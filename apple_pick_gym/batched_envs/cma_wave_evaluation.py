@@ -75,6 +75,15 @@ class CmaReplayContext:
     # "closed_loop" (recorded targets through the sim arm) | "tcp_prescribed"
     # (kinematic arm follows the recorded TCP; arm-free plant sys-ID).
     replay_mode: str = "closed_loop"
+    # Taut-TCP datasets: anchor each candidate's settled T junction to the logged one
+    # (replaces the fixed base lift). Plain default so older pickles read it as off.
+    anchor_taut_junction: bool = False
+    # ... restricted to height (x/y stay as built).
+    anchor_taut_z_only: bool = False
+    # ... with its target raised this far (m) above the logged junction.
+    anchor_taut_lift_m: float = 0.0
+    # ... or solved per candidate after the grasp: None | "weight" | "force".
+    anchor_taut_lift_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +191,10 @@ def build_cma_replay_artifacts(
             reuse_replicated_mujoco=bool(context.reuse_replicated_mujoco),
             enable_self_collisions=bool(context.enable_self_collisions),
             dynamic_apple=bool(context.dynamic_apple),
+            anchor_taut_junction=bool(getattr(context, "anchor_taut_junction", False)),
+            anchor_taut_z_only=bool(getattr(context, "anchor_taut_z_only", False)),
+            anchor_taut_lift_m=float(getattr(context, "anchor_taut_lift_m", 0.0)),
+            anchor_taut_lift_mode=getattr(context, "anchor_taut_lift_mode", None),
         )
         replay_sim_config = real_replay_sim_config(
             num_envs=1,
@@ -247,6 +260,10 @@ def build_cma_replay_context_from_cli(
     enable_self_collisions: bool = False,
     dynamic_apple: bool = True,
     replay_mode: str = "closed_loop",
+    anchor_taut_junction: bool = False,
+    anchor_taut_z_only: bool = False,
+    anchor_taut_lift_m: float = 0.0,
+    anchor_taut_lift_mode: str | None = None,
 ) -> CmaReplayContext:
     """Construct replay context from CMA CLI ``_run`` settle/build inputs."""
     settle_substeps = settle_config.get("settle_substeps")
@@ -274,6 +291,10 @@ def build_cma_replay_context_from_cli(
         enable_self_collisions=bool(enable_self_collisions),
         dynamic_apple=bool(dynamic_apple),
         replay_mode=str(replay_mode),
+        anchor_taut_junction=bool(anchor_taut_junction),
+        anchor_taut_z_only=bool(anchor_taut_z_only),
+        anchor_taut_lift_m=float(anchor_taut_lift_m),
+        anchor_taut_lift_mode=None if anchor_taut_lift_mode is None else str(anchor_taut_lift_mode),
     )
 
 
@@ -409,6 +430,17 @@ def _worker_failure_detail(
     )
 
 
+# Worker stdout lines worth keeping in the run log (taut-TCP build diagnostics such as
+# the lift closure and T anchor shift); the rest is module-load noise.
+_RELAYED_WORKER_LINE_PREFIXES = ("taut lift closure", "taut-tcp ")
+
+
+def _relay_worker_build_lines(stdout: str | None) -> None:
+    for line in (stdout or "").splitlines():
+        if line.startswith(_RELAYED_WORKER_LINE_PREFIXES):
+            print(line, flush=True)
+
+
 def _run_isolated_cma_wave_once(
     spec: CmaWaveEvaluationSpec,
     *,
@@ -436,6 +468,7 @@ def _run_isolated_cma_wave_once(
             timeout=timeout_s,
             check=False,
         )
+        _relay_worker_build_lines(completed.stdout)
         if completed.returncode != 0:
             raise CmaGenerationFailure(
                 "generation_evaluation",

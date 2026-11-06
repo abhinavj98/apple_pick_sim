@@ -98,6 +98,8 @@ EPISODE_METADATA_KEYS: tuple[str, ...] = (
     "rest_junction_pos",
     # Real→batched --taut-tcp: build moves the settled apple to the grasp by translation.
     "grasp_transport",
+    # Retaut: real static wrist Fz (mean ft_wrist z, frames 1-5) for the taut lift closure.
+    "static_ft_wrist_z",
 )
 
 

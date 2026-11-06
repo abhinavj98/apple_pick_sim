@@ -59,3 +59,80 @@ s02 seed 56 with the stopped run's flags (`--replay-mode tcp_prescribed --full-t
 --hold-aggregation none`, train 1,2,4,5,6,7, val 0,3). Compare against
 `cma_s02_val03_seed56` on frame-0 force and torque, the holdout gate (direction 0 force
 magnitude), and `match_metrics.json`.
+
+## Update 2026-10-15: per-candidate T anchor replaces the fixed lift
+
+`base_lift_m` (12 mm on s02) was a single sag guess, but sag depends on each
+candidate's stiffness. The s02 lift12 best candidate sagged only about 5 mm, so its
+T junction settled 6–8 mm above the logged one, and the lift traded off against
+primary stiffness. `--anchor-taut-junction` (`make_real_replay_build_env_fn(...,
+anchor_taut_junction=True)`) runs `anchor_settled_junction_to_rest` in the
+translate-only branch, after the free settle and before
+`translate_apple_to_logged_grasp`. It rigidly shifts each candidate's settled plant
+so its T sits on that episode's `rest_junction_pos`, the per-direction T the radius
+solve assumes. Each shift (the candidate's effective lift) is printed as
+`taut-tcp T anchor shift mm`. With the anchor on, the dataset's baked-in lift has no
+effect. The flag is off by default.
+
+A separate issue remains: the catalog spur rest direction is straight down, while the
+real s02 spur leans about 13° toward +x/+y. This leaves the spur tip about 19 mm off
+laterally, and the anchor does not address it.
+
+## Update 2026-10-15: close the taut radius against the built spur tip
+
+The radius solve put the spur tip at the catalog spur length along the during-run
+T → spur-end **marker** direction. The build, however, hangs the spur along the
+**manual catalog angles**, which for s02 point straight down, while the marker chord
+leans about 13° toward +x/+y. On s02:
+
+- The apple was taut against the marker tip but 2–5 mm short of the built one, so
+  every direction started slack.
+- The grasp transport moved the apple 4.5 mm up.
+- The T junction rose about 4.3 mm in the post-grasp settle, and the sim grasp Fz
+  read about 2.3 N off the real one (real is +0.1 to +0.3 N: the stem carries the apple).
+
+The fix is `real_pre_grasp_params.build_spur_tip`, which returns the build's tip: the
+same `_resolve_rod_directions` as the build, then the catalog spur length.
+`_tcp_derived_apple_poses(catalog_spur_tip=True, fixture_path=...)` now closes against
+that tip, and the report records `spur_tip_direction_source`. For datasets whose raw
+parquets are gone, `retaut_converted_dataset` and `robot_replay/retaut_batched_dataset.py`
+re-solve from episode metadata, using `rest_junction_pos` and the built spur direction.
+
+s02 result:
+
+- The radius drops from 33.3 mm to 28.6 mm, with direction 0 binding.
+- Density rises to 2247 kg/m³. The logged 220 g mass is kept: the weight must be
+  right, and density is a closure quantity.
+- In a probe build with the T anchor on, the transport becomes sideways only, the T
+  stays within 0.3 mm of the logged one, and the grasp Fz drops from about +2.5 N to
+  between −0.04 and +1.1 N.
+- A 3–4 mm sideways swing of the spur tip toward the apple remains.
+
+## Update 2026-10-23: taut lift closure (`--anchor-taut-lift-closure`)
+
+After the T anchor and the post-grasp settle, `close_taut_lift` lifts each plant (not the
+welded apple or gripper proxy) so that the static wrist Fz hits a target:
+
+- `weight`: the starting Fz plus `m_apple * g`.
+- `force`: the episode's real `static_ft_wrist_z`, with one lift per candidate (the
+  median over its directions), clamped to [0, 25] mm.
+- `force_direction`: `force` with one lift per direction, clamped to ±25 mm.
+
+The steps, and what each one fixes:
+
+- **Probe.** A 3 mm probe measures the slope. A slope under 100 N/m is unusable, since
+  read noise is about 0.2 N over the probe. In `force_direction` such a world takes its
+  candidate's median lift; worlds share a candidate when their support kp, roll kp and
+  ζ match. Before this, it kept lift 0. On s03 seed 56 held-out, that left d0 at
+  −2.3 N against a real +1.9 N.
+- **Secant refinement.** Up to two secant refinements, one settle each, follow the
+  first move, because Fz(lift) stiffens as the plant goes taut. On the s03 baseline, the
+  force gained over the first 3 mm is 5 N, over 6 mm 13 N and over 10 mm 25 N, so
+  extrapolating the probe slope missed by up to 1.4 N. With refinement, the misses on
+  the s03 old fit and the baseline are 0.2–0.5 N.
+- **Logging.** The report carries `target_fz_n`, `residual_n` and `fallback`. Worker
+  processes relay their `taut lift closure` and `taut-tcp` lines into the run log.
+
+Very soft candidates are still unreachable within 25 mm. On s03, support kp near its
+10^2 bound sagged 271 mm before the anchor and never settled, and the Fz misses were
+1–6 N. Those misses now show up as large residuals instead of a silent zero lift.

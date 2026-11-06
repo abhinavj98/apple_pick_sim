@@ -270,6 +270,9 @@ def real_replay_sim_config(
 def anchor_settled_junction_to_rest(
     env: ApplePickBatchedSysIdEnv,
     per_env_meta: Sequence[Mapping[str, Any]],
+    *,
+    z_only: bool = False,
+    lift_m: float = 0.0,
 ) -> np.ndarray:
     """Translate each free-settled plant so its T junction sits at the logged rest one.
 
@@ -277,6 +280,8 @@ def anchor_settled_junction_to_rest(
     ahead of time, so after the pre-grasp settle each world's plant is shifted by
     ``rest_junction_pos - settled primary_spur junction`` (the during-run frame-0
     junction). Rigid translation keeps the settle exact under uniform gravity.
+    ``z_only`` keeps the built x/y and shifts height only; ``lift_m`` raises the target
+    above the logged (loaded) junction, so the later grasp pulls the plant down onto it.
     Returns the ``(num_envs, 3)`` shifts.
     """
     scene = env._sim.scene
@@ -298,9 +303,226 @@ def anchor_settled_junction_to_rest(
         targets[w] = np.asarray(raw, dtype=np.float64).reshape(3) + np.asarray(
             layout.world_origin(w), dtype=np.float64
         )
+    targets[:, 2] += float(lift_m)
     shifts = targets - settled.astype(np.float64)
+    if z_only:
+        shifts[:, 0:2] = 0.0
     translate_fruiting_worlds(scene.cable, shifts)
     return shifts
+
+
+TAUT_LIFT_MODES: tuple[str, ...] = ("weight", "force")
+# Build-level lift modes: ``force_direction`` is ``force`` solved per world (one lift per
+# direction, not the candidate median) and allowed to lower the plant as well as raise it.
+TAUT_LIFT_BUILD_MODES: tuple[str, ...] = (*TAUT_LIFT_MODES, "force_direction")
+_TAUT_MAX_LIFT_M = 0.025
+# Probe slopes under this (N/m) are within read noise (~0.2 N over the 3 mm probe) of a
+# dead probe; two secant refinements close a convex Fz(lift) to ~0.1 N.
+_TAUT_MIN_SLOPE_N_PER_M = 100.0
+_TAUT_LIFT_REFINE_STEPS = 2
+_GRAVITY_MPS2 = 9.81
+
+
+def close_taut_lift(
+    *,
+    mode: str,
+    read_fz: Callable[[], np.ndarray],
+    translate: Callable[[np.ndarray], None],
+    settle: Callable[[], None],
+    group_keys: Sequence[Any],
+    apple_mass_kg: np.ndarray,
+    real_static_fz: np.ndarray | None = None,
+    probe_m: float = 0.003,
+    max_lift_m: float = 0.025,
+    min_lift_m: float = 0.0,
+    per_world: bool = False,
+    refine_steps: int = _TAUT_LIFT_REFINE_STEPS,
+    min_slope_n_per_m: float = _TAUT_MIN_SLOPE_N_PER_M,
+) -> dict[str, Any]:
+    """Raise each settled, grasped plant so it carries the right static load.
+
+    The logged T junction is the loaded height; the build anchors the plant there, so
+    the gripper ends up holding the apple. Lifting the plant (not the apple) by ``L``
+    adds about ``k * L`` of static wrist Fz, with ``k`` the candidate's own stiffness.
+    ``mode`` sets the target Fz: ``"weight"`` -> ``Fz0 + m_apple * g`` (the plant
+    carries the apple's weight), ``"force"`` -> ``real_static_fz``. One probe lift
+    measures ``k`` per world; a slope under ``min_slope_n_per_m`` is unusable (within
+    read noise of a dead probe). ``group_keys`` names each world's candidate: shared
+    mode gives the candidate the median of its worlds' lifts; ``per_world`` keeps each
+    world's own lift and gives a bad-slope world the candidate median instead (lift 0
+    when no world of the candidate has a usable slope). Then up to ``refine_steps``
+    secant corrections (one settle each) walk the lift onto the target, since Fz(L)
+    stiffens as the plant goes taut; they stop once no lift moves by 0.1 mm. Lifts are
+    clamped to ``[min_lift_m, max_lift_m]`` (a negative ``min_lift_m`` lets the plant be
+    lowered). ``clamped`` flags worlds that fell back or hit a bound.
+    """
+    if mode not in TAUT_LIFT_MODES:
+        raise ValueError(f"mode must be one of {TAUT_LIFT_MODES}, got {mode!r}")
+    if mode == "force" and real_static_fz is None:
+        raise ValueError("force mode needs real_static_fz (episode static_ft_wrist_z)")
+    lo, hi = float(min_lift_m), float(max_lift_m)
+    f0 = np.asarray(read_fz(), dtype=np.float64).reshape(-1)
+    n = f0.shape[0]
+    if mode == "weight":
+        target = f0 + np.asarray(apple_mass_kg, dtype=np.float64) * _GRAVITY_MPS2
+    else:
+        target = np.asarray(real_static_fz, dtype=np.float64).reshape(-1)
+    keys = list(group_keys)
+    groups = [[w for w, k in enumerate(keys) if k == key] for key in dict.fromkeys(keys)]
+
+    def move_to(lift_now: np.ndarray, lift_new: np.ndarray) -> np.ndarray:
+        shift = np.zeros((n, 3), dtype=np.float64)
+        shift[:, 2] = lift_new - lift_now
+        translate(shift)
+        settle()
+        return np.asarray(read_fz(), dtype=np.float64).reshape(-1)
+
+    def pool(step: np.ndarray, good: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per-world (or candidate-median) step; ``solved`` False where no world of the
+        candidate has a usable ``step``."""
+        out = np.zeros(n, dtype=np.float64)
+        solved = np.zeros(n, dtype=bool)
+        for members in groups:
+            ok = [w for w in members if good[w]]
+            if not ok:
+                continue
+            median = float(np.median(step[ok]))
+            for w in members:
+                out[w] = step[w] if per_world and good[w] else median
+                solved[w] = True
+        return out, solved
+
+    probe = np.full(n, float(probe_m))
+    f1 = move_to(np.zeros(n), probe)
+    slope = (f1 - f0) / float(probe_m)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        per_world_lift = (target - f0) / slope
+    usable = np.isfinite(per_world_lift) & (slope >= float(min_slope_n_per_m))
+    raw, solved = pool(per_world_lift, usable)
+    own = usable if per_world else np.zeros(n, dtype=bool)
+    fallback = [bool(not own[w]) if per_world else bool(not solved[w]) for w in range(n)]
+    lift = np.where(solved, np.clip(raw, lo, hi), 0.0)
+    out_of_range = (raw < lo) | (raw > hi)
+    fz = move_to(probe, lift)
+    prev_lift, prev_fz = probe, f1
+    refine_slope = np.where(usable, slope, np.nan)
+    for _ in range(max(int(refine_steps), 0)):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            secant = (fz - prev_fz) / (lift - prev_lift)
+        trusted = (np.abs(lift - prev_lift) >= 1e-3) & np.isfinite(secant)
+        trusted &= secant >= float(min_slope_n_per_m)
+        refine_slope = np.where(trusted, secant, refine_slope)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            step = (target - fz) / refine_slope
+        # A fallback world has no usable slope of its own: it takes the candidate step.
+        delta, moved = pool(step, np.isfinite(step) & ~np.asarray(fallback, dtype=bool))
+        new_lift = np.where(solved & moved, np.clip(lift + delta, lo, hi), lift)
+        if float(np.max(np.abs(new_lift - lift))) < 1e-4:
+            break
+        prev_lift, prev_fz = lift, fz
+        out_of_range = (lift + delta < lo) | (lift + delta > hi)
+        fz = move_to(lift, new_lift)
+        lift = new_lift
+    clamped = [
+        bool(fallback[w] or not solved[w] or out_of_range[w]) for w in range(n)
+    ]
+    return {
+        "mode": mode,
+        "lift_m": lift,
+        "slope_n_per_m": slope,
+        "per_world_lift_m": per_world_lift,
+        "fz_before_n": f0,
+        "fz_after_n": fz,
+        "target_fz_n": target,
+        "residual_n": fz - target,
+        "fallback": fallback,
+        "clamped": clamped,
+    }
+
+
+def _static_wrist_fz(env: ApplePickBatchedSysIdEnv) -> np.ndarray:
+    """Per-world static wrist Fz (N) the first replay frame sees, from the post-settle
+    seeded coupling cache (``tcp_force`` for a kinematic arm, as ``ft_wrist`` uses)."""
+    obs = env._sim.gather_obs()
+    key = "tcp_force" if getattr(env._sim.scene, "ft_from_proxy_forces", False) else (
+        "tcp_coupling_force"
+    )
+    return np.asarray(obs[key].numpy(), dtype=np.float64).reshape(-1, 6)[:, 2]
+
+
+def _run_taut_lift_closure(
+    env: ApplePickBatchedSysIdEnv,
+    metas: Sequence[Mapping[str, Any]],
+    *,
+    mode: str,
+    settle: Callable[[], None],
+    support_kp: Sequence[float] | None,
+    support_roll_kp: Sequence[float] | None,
+    support_zeta: Sequence[float] | None,
+) -> dict[str, Any]:
+    """Wire :func:`close_taut_lift` to a built env: lift woody bodies only (apple and
+    gripper proxy stay welded at the grasp); one candidate = equal support drives.
+    ``force_direction`` gives every world (direction) its own lift and a +/- clamp; the
+    candidate grouping then only supplies the bad-probe fallback."""
+    if mode not in TAUT_LIFT_BUILD_MODES:
+        raise ValueError(f"mode must be one of {TAUT_LIFT_BUILD_MODES}, got {mode!r}")
+    per_direction = mode == "force_direction"
+    scene = env._sim.scene
+    layout = scene.layout
+    exclude = tuple(int(i) for i in layout.apple_body_indices) + tuple(
+        int(i) for i in layout.proxy_body_indices
+    )
+    n = len(metas)
+    masses = np.array(
+        [
+            4.0 / 3.0 * math.pi * float(p.apple_radius) ** 3 * float(p.apple_density)
+            for p in env._sim.per_env_params
+        ],
+        dtype=np.float64,
+    )
+    group_keys = [
+        (
+            None if support_kp is None else float(support_kp[w]),
+            None if support_roll_kp is None else float(support_roll_kp[w]),
+            None if support_zeta is None else float(support_zeta[w]),
+        )
+        if any(v is not None for v in (support_kp, support_roll_kp, support_zeta))
+        else w
+        for w in range(n)
+    ]
+    static = [m.get("static_ft_wrist_z") for m in metas]
+    report = close_taut_lift(
+        mode="force" if per_direction else mode,
+        read_fz=lambda: _static_wrist_fz(env),
+        translate=lambda shifts: translate_fruiting_worlds(
+            scene.cable, shifts, exclude_bodies=exclude
+        ),
+        settle=settle,
+        group_keys=group_keys,
+        apple_mass_kg=masses,
+        real_static_fz=None if any(v is None for v in static) else np.asarray(static, float),
+        max_lift_m=_TAUT_MAX_LIFT_M,
+        min_lift_m=-_TAUT_MAX_LIFT_M if per_direction else 0.0,
+        per_world=per_direction,
+    )
+    print(
+        f"taut lift closure ({mode}) lift mm / slope N/mm / Fz before->after (target) N: "
+        + "  ".join(
+            f"[{1e3 * l:.1f} {1e-3 * k:.3f} {a:+.2f}->{b:+.2f} ({t:+.2f})"
+            f"{' clamp' if c else ''}]"
+            for l, k, a, b, t, c in zip(
+                report["lift_m"],
+                report["slope_n_per_m"],
+                report["fz_before_n"],
+                report["fz_after_n"],
+                report["target_fz_n"],
+                report["clamped"],
+                strict=True,
+            )
+        ),
+        flush=True,
+    )
+    return report
 
 
 def _report_junction_offset_from_logged(
@@ -348,9 +570,23 @@ def make_real_replay_build_env_fn(
     enable_self_collisions: bool = False,
     dynamic_apple: bool = True,
     anchor_rest_junction: bool | None = None,
+    anchor_taut_junction: bool = False,
+    anchor_taut_z_only: bool = False,
+    anchor_taut_lift_m: float = 0.0,
+    anchor_taut_lift_mode: str | None = None,
 ) -> Callable[..., ApplePickBatchedSysIdEnv]:
     """``anchor_rest_junction`` (default: on for ``tcp_pose``) pins each settled plant's
-    T junction to the logged frame-0 one; see :func:`anchor_settled_junction_to_rest`."""
+    T junction to the logged frame-0 one; see :func:`anchor_settled_junction_to_rest`.
+
+    ``anchor_taut_junction`` applies the same per-candidate anchor to taut-TCP
+    (translate-only) datasets before the apple is moved to the grasp, replacing the
+    fixed ``base_lift_m`` sag guess: each candidate's free-settled T lands on its
+    logged one whatever its stiffness. The shifts are kept on
+    ``build_env_fn.last_taut_junction_shift_m`` (the candidate's effective lift).
+    ``anchor_taut_z_only`` restricts that anchor to height; ``anchor_taut_lift_m``
+    raises its target above the logged junction. ``anchor_taut_lift_mode`` instead
+    solves that lift per candidate after the grasp (:func:`close_taut_lift`); the report
+    is kept on ``build_env_fn.last_taut_lift_closure``."""
     if anchor_rest_junction is None:
         anchor_rest_junction = controller_mode == "tcp_pose"
 
@@ -486,8 +722,25 @@ def make_real_replay_build_env_fn(
             raise ValueError("mixed grasp_transport across envs; reconvert the dataset")
         if cable is not None:
             if translate_only:
-                # Taut-TCP datasets: the plant keeps its settled sag (no junction
-                # anchor) and the apple moves to the logged grasp by translation only.
+                # Taut-TCP datasets: the apple moves to the logged grasp by translation
+                # only. Without ``anchor_taut_junction`` the plant keeps its settled sag.
+                if anchor_taut_junction:
+                    build_env_fn.last_taut_junction_shift_m = (
+                        anchor_settled_junction_to_rest(
+                            env,
+                            metas,
+                            z_only=bool(anchor_taut_z_only),
+                            lift_m=float(anchor_taut_lift_m),
+                        )
+                    )
+                    print(
+                        "taut-tcp T anchor shift mm: "
+                        + "  ".join(
+                            "[" + " ".join(f"{1e3 * v:+.1f}" for v in row) + "]"
+                            for row in build_env_fn.last_taut_junction_shift_m
+                        ),
+                        flush=True,
+                    )
                 gaps = translate_apple_to_logged_grasp(scene, metas)
                 build_env_fn.last_grasp_transport_gap_m = gaps
                 print(
@@ -561,6 +814,21 @@ def make_real_replay_build_env_fn(
                 per_env_params=env._sim.per_env_params,
                 substeps=post_grasp_n,
             )
+            if translate_only and anchor_taut_junction and anchor_taut_lift_mode is not None:
+                build_env_fn.last_taut_lift_closure = _run_taut_lift_closure(
+                    env,
+                    metas,
+                    mode=str(anchor_taut_lift_mode),
+                    settle=lambda: apply_post_grasp_vbd_settle(
+                        scene,
+                        config=settle_config,
+                        per_env_params=env._sim.per_env_params,
+                        substeps=post_grasp_n,
+                    ),
+                    support_kp=support_kp_tuple,
+                    support_roll_kp=support_roll_kp_tuple,
+                    support_zeta=support_zeta_tuple,
+                )
             if translate_only:
                 build_env_fn.last_junction_offset_from_logged_m = (
                     _report_junction_offset_from_logged(env, metas)

@@ -315,6 +315,32 @@ pooled optimizer context plus physical-direction diagnostics;
 returns pooled fitness (or a transition-count weighted per-direction aggregate
 when pooling is disabled).
 
+**Paired objective (`--objective paired`, default under
+`--replay-mode tcp_prescribed`).** When the sim TCP follows the recorded TCP,
+replay row *k* and recorded row *k* share the same plant input, so
+`paired_residual.score_candidate_paired` scores the plant frame by frame instead
+of as unpaired bags. It scores **force (3), torque (3), absolute woody junction
+positions (3 per junction) and bend angles**. Each residual is divided by a scale
+(force 0.4 N, torque 0.04 N·m, position 5 mm, bend 0.05 rad) and passed through a
+Huber loss (knee `PAIRED_HUBER_DELTA` = 5 scale units). The torque scale is about
+13 % of the ~0.3 N·m real torque, matching the force scale against ~3 N. The terms
+are weighted by `--force-weight` (default 2), `--torque-weight` (default 0.1),
+`--position-weight` (default 1) and `--bend-weight` (default 1). At these defaults
+the last s02 lift12 best candidate splits about 48/38/13/1 % before the torque
+down-weight. Torque is kept low because its error mostly reflects the grasp lever
+arm, not plant stiffness. Absolute positions include constant build-geometry
+offsets (about 6 mm at the spur junction and 21 mm at the stem junction on s02),
+which CMA will also pull on. The prescribed TCP channels are not scored.
+The frames scored are hold frames, plus move_out under `full_trajectory`, and only
+those stable on both sides. The fitness is the frame-weighted mean over directions,
+and it fills the same `aggregate_sinkhorn` slot, so ranking, penalties and the
+holdout baseline-vs-fitted comparison are unchanged. A direction with no scorable
+frame disqualifies the candidate. `paired_force_rmse_n`, `paired_torque_rmse_nm`, `paired_position_rmse_m` and
+`paired_bend_rmse_rad` are reported per candidate, per generation (`best_eligible_paired_*`) and in the
+holdout metric blocks. There is no sim F/T filter and no force-bias term: real
+`ft_wrist` is tared (EMA−EMA against an apple-free replay), so a constant force
+residual is plant error. `paired` under `closed_loop` is rejected.
+
 `mmd.biased_mmd2` remains available for offline diagnostics. Its helper path in
 `apple_pick_gym/batched_envs/batched_sysid_mmd_grid.py` is stale and is not the
 production optimization contract. Do not infer current scoring behavior from
@@ -427,6 +453,7 @@ woody starts and ends. Those properties must not be copied into
 | `mmd_features.build_state_matrix`, `build_transition_features_by_direction`, `combine_transition_features` | State and transition rows |
 | `mmd.fit_gt_normalization`, `apply_normalization` | GT mean plus fixed physical scale |
 | `wasserstein.prepare_gt_wasserstein_scoring_context`, `score_candidate_wasserstein_complete`, `sinkhorn_distance` | Production Sinkhorn context and score |
+| `paired_residual.score_candidate_paired`, `paired_residual_from_states`, `paired_frame_mask` | Paired per-frame force, torque, position and bend fitness for `tcp_prescribed` |
 | `holdout_gates.magnitude_ratio_ok`, `trend_pearson_ok`, `signed_parallel_series`, `tcp_displacement_along_pull` | Holdout magnitude/trend reductions; \(x_{\mathrm{hold0}}\) = first hold frame (rest hold after default convert inject) |
 | `apple_pick_gym/batched_envs/holdout_evaluation.py` — `cartesian_ft_mae`, `direction_verification` | Diagnostic Cartesian MAE; torque folded into `force_magnitude_ok` |
 | `batched_trajectory_store.BatchedEpisodeWriter`, `BatchedSysIdDataset` | Batched Parquet write/load contract |
@@ -444,6 +471,9 @@ Key tests:
 - `apple_pick_sim/tests/test_wasserstein.py` — per-direction and pooled
   contexts, completeness, singleton bags, direction one-hots, and
   `include_delta` / `categorical_weight` contract mismatches.
+- `apple_pick_sim/tests/test_paired_residual.py` — force, torque, position and
+  bend terms (TCP never scored), weights, Huber knee, both-side stable mask, missing direction, frame-count
+  mismatch.
 - `apple_pick_sim/tests/test_holdout_gates.py` — seed-17 split, factor-of-3
   magnitude, Pearson ≥ 0.5, zero-variance deferral, signed \(F_\parallel\),
   first-hold \(x_{\mathrm{hold0}}\).

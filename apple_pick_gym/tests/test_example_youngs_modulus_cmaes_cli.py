@@ -775,7 +775,13 @@ def test_build_cmaes_report_records_level_bag_scoring_flags():
     assert payload["scoring"]["hold_aggregation"] == "none"
     assert payload["scoring"]["full_trajectory"] is True
     assert payload["scoring"]["real_ft_column"] == "ft_wrist"
-    assert payload["replay"] == {"mode": "closed_loop"}
+    assert payload["replay"] == {
+        "mode": "closed_loop",
+        "anchor_taut_junction": False,
+        "anchor_taut_z_only": False,
+        "anchor_taut_lift_m": 0.0,
+        "anchor_taut_lift_mode": None,
+    }
     assert payload["scoring"]["wave_max_attempts"] == 5
 
     custom = module._build_cmaes_report_payload(
@@ -1938,7 +1944,7 @@ def test_run_vic_pose_real_search_uses_kp_and_wide_e_bounds(monkeypatch, tmp_pat
         viewer="null",
     )
     module._run(args, argparse.ArgumentParser(), viewer=MagicMock())
-    kp_lo = module._LOG10_200_PER_M
+    kp_lo = module._LOG10_300_PER_M
     kp_hi = module._LOG10_4KN_PER_M
     e_lo = module._LOG10_100KPA
     e_hi = module._LOG10_10GPA
@@ -3818,3 +3824,104 @@ def test_run_records_snapshot_video_on_selected_generations(monkeypatch, tmp_pat
     module._run(args, argparse.ArgumentParser(), viewer=MagicMock())
     assert [generation for generation, _log10 in recorded] == [0, 5]
     assert snapshot_direction_pools == [(0, 1), (0, 1)]
+
+
+def test_parser_objective_defaults_follow_replay_mode(monkeypatch):
+    module = _load_module()
+    import newton.examples
+
+    monkeypatch.setattr(newton.examples, "create_parser", argparse.ArgumentParser)
+    parser = module._make_parser()
+    base = ["--dataset", "/tmp/gt", "--output", "/tmp/cma"]
+    closed = parser.parse_args(base)
+    assert module._resolve_scoring_objective(closed) == "sinkhorn"
+    prescribed = parser.parse_args([*base, "--replay-mode", "tcp_prescribed"])
+    assert module._resolve_scoring_objective(prescribed) == "paired"
+    assert prescribed.force_weight == pytest.approx(cmaes.DEFAULT_FORCE_WEIGHT)
+    assert prescribed.bend_weight == pytest.approx(1.0)
+    explicit = parser.parse_args(
+        [*base, "--replay-mode", "tcp_prescribed", "--objective", "sinkhorn"]
+    )
+    assert module._resolve_scoring_objective(explicit) == "sinkhorn"
+    bad = parser.parse_args([*base, "--objective", "paired"])
+    with pytest.raises(SystemExit, match="tcp_prescribed"):
+        module._resolve_scoring_objective(bad)
+    assert prescribed.torque_weight == pytest.approx(cmaes.DEFAULT_TORQUE_WEIGHT)
+    assert cmaes.DEFAULT_TORQUE_WEIGHT == pytest.approx(0.1)
+    assert prescribed.position_weight == pytest.approx(1.0)
+    weights = parser.parse_args(
+        [*base, "--force-weight", "8", "--bend-weight", "0.5",
+         "--torque-weight", "0.25", "--position-weight", "3"]
+    )
+    assert weights.force_weight == pytest.approx(8.0)
+    assert weights.bend_weight == pytest.approx(0.5)
+    assert weights.torque_weight == pytest.approx(0.25)
+    assert weights.position_weight == pytest.approx(3.0)
+
+
+def test_build_cmaes_report_records_paired_objective():
+    module = _load_module()
+    scoring = cmaes.YoungsModulusScoringConfig(
+        hold_aggregation="none",
+        full_trajectory=True,
+        objective="paired",
+        force_weight=8.0,
+        bend_weight=0.5,
+        torque_weight=0.25,
+        position_weight=3.0,
+    )
+    payload = module._build_cmaes_report_payload(
+        {},
+        dataset="/tmp/gt",
+        output="/tmp/out",
+        ranges_path="/tmp/ranges.json",
+        base_seed=0,
+        initial_mean_log10=None,
+        initial_sigma_log10=0.5,
+        max_generations=1,
+        scoring=scoring,
+        command_status="completed",
+        population_size=2,
+        force_magnitude_weight=0.0,
+        isolated_eval_waves=True,
+        replay_mode="tcp_prescribed",
+        anchor_taut_junction=True,
+        anchor_taut_z_only=True,
+        anchor_taut_lift_m=0.006,
+        anchor_taut_lift_mode="force",
+    )
+    assert payload["replay"]["anchor_taut_junction"] is True
+    assert payload["replay"]["anchor_taut_lift_mode"] == "force"
+    assert payload["replay"]["anchor_taut_lift_m"] == pytest.approx(0.006)
+    assert payload["replay"]["anchor_taut_z_only"] is True
+    assert payload["scoring"]["objective"] == "paired"
+    assert payload["scoring"]["force_weight"] == pytest.approx(8.0)
+    assert payload["scoring"]["bend_weight"] == pytest.approx(0.5)
+    assert payload["scoring"]["torque_weight"] == pytest.approx(0.25)
+    assert payload["scoring"]["position_weight"] == pytest.approx(3.0)
+
+
+def test_parser_anchor_taut_junction_flag(monkeypatch):
+    module = _load_module()
+    import newton.examples
+
+    monkeypatch.setattr(newton.examples, "create_parser", argparse.ArgumentParser)
+    parser = module._make_parser()
+    base = ["--dataset", "/tmp/gt", "--output", "/tmp/cma"]
+    assert parser.parse_args(base).anchor_taut_junction is False
+    assert parser.parse_args([*base, "--anchor-taut-junction"]).anchor_taut_junction is True
+    assert parser.parse_args(base).anchor_taut_z_only is False
+    args = parser.parse_args([*base, "--anchor-taut-junction", "--anchor-taut-z-only"])
+    assert args.anchor_taut_z_only is True
+    assert parser.parse_args(base).anchor_taut_lift_m == 0.0
+    args = parser.parse_args([*base, "--anchor-taut-junction", "--anchor-taut-lift-m", "0.006"])
+    assert args.anchor_taut_lift_m == pytest.approx(0.006)
+    assert parser.parse_args(base).anchor_taut_lift_closure is None
+    args = parser.parse_args([*base, "--anchor-taut-junction", "--anchor-taut-lift-closure", "weight"])
+    assert args.anchor_taut_lift_closure == "weight"
+    args = parser.parse_args(
+        [*base, "--anchor-taut-junction", "--anchor-taut-lift-closure", "force_direction"]
+    )
+    assert args.anchor_taut_lift_closure == "force_direction"
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--anchor-taut-lift-closure", "mass"])

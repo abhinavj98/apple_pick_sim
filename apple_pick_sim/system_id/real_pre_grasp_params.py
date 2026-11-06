@@ -209,6 +209,36 @@ def _resolve_rod_directions(
     return spur_dir, stem_dir, "manual_catalog_angles"
 
 
+def build_spur_tip(
+    snap: dict[str, Any],
+    parts: dict[str, Any],
+    *,
+    primary_dir: tuple[float, float, float],
+) -> tuple[np.ndarray, str]:
+    """Spur tip as the plant build makes it: junction + catalog spur length along the
+    build's spur direction (manual catalog angles when present, else the marker chord).
+
+    Returns ``(tip_xyz, direction_source)``. Taut closures must use this tip, not the
+    spur-end marker direction, or the built stem starts slack or stretched.
+    """
+    start9 = np.asarray(snap["woody_part_start_pos"], dtype=np.float64).reshape(9)
+    end9 = np.asarray(snap["woody_part_end_pos"], dtype=np.float64).reshape(9)
+    junction = start9[0:3]
+    spur_end = end9[0:3]
+    chord_spur = _unit(spur_end - junction, field="spur_direction")
+    chord_stem = _unit(
+        coerce_xyz(snap["apple_pos"], field="apple_pos") - spur_end, field="stem_direction"
+    )
+    spur_dir, _stem_dir, source = _resolve_rod_directions(
+        primary_dir=primary_dir,
+        parts=parts,
+        chord_spur_dir=chord_spur,
+        chord_stem_dir=chord_stem,
+    )
+    length = float(parts["spur"]["length_m"])
+    return junction + length * np.asarray(spur_dir, dtype=np.float64), source
+
+
 @dataclass(frozen=True)
 class PreGraspMappedGeometry:
     """Geometry extracted from real pre_grasp_geometry for plant rebuild."""

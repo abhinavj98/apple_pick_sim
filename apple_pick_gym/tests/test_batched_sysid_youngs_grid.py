@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from apple_pick_sim.fruiting_system import params as fs
+from apple_pick_sim.system_id.paired_residual import PairedCandidateResult
 from apple_pick_sim.system_id.wasserstein import WassersteinCandidateResult
 from apple_pick_sim.tests.conftest import RANGES_FIXTURE
 from apple_pick_gym.batched_envs import batched_sysid_cmaes as cmaes
@@ -1369,3 +1370,114 @@ def test_evaluate_multi_structure_records_preparation_error_and_fail_fast_raises
             scoring=cmaes.YoungsModulusScoringConfig(n_directions=5),
             fail_fast=True,
         )
+
+
+def _paired_result(*, aggregate: float, missing: tuple[int, ...] = ()) -> PairedCandidateResult:
+    return PairedCandidateResult(
+        candidate_index=0,
+        stiffnesses={},
+        aggregate=float(aggregate),
+        per_direction={} if missing else {0: float(aggregate)},
+        per_direction_n_frames={} if missing else {0: 8},
+        per_direction_force_rmse_n={} if missing else {0: 1.5},
+        per_direction_bend_rmse_rad={} if missing else {0: 0.02},
+        force_rmse_n=float("nan") if missing else 1.5,
+        bend_rmse_rad=float("nan") if missing else 0.02,
+        missing_directions=missing,
+        torque_rmse_nm=float("nan") if missing else 0.3,
+        position_rmse_m=float("nan") if missing else 0.012,
+    )
+
+
+def test_score_prepared_paired_objective_uses_paired_scorer(
+    monkeypatch: pytest.MonkeyPatch,
+    gt_params: fs.FruitingSystemParams,
+):
+    candidate = cmaes.YoungsModulusCandidate(1.0e8, 1.0e7, 1.0e7)
+    prepared = _prepared_structure(
+        structure_idx=0, candidates=(candidate,), directions=(0,), gt_params=gt_params
+    )
+    replay_by_key = {multi.ReplaySlotKey(0, 0, 0): _dummy_recorded_episode(direction_idx=0)}
+    monkeypatch.setattr(cmaes, "replay_instability_fraction_all_frames", lambda **_k: 0.0)
+
+    def _no_sinkhorn(**_kwargs):
+        raise AssertionError("Sinkhorn must not run under objective='paired'")
+
+    monkeypatch.setattr(cmaes, "score_candidate_wasserstein_complete", _no_sinkhorn)
+    seen: dict = {}
+
+    def _paired(**kwargs):
+        seen.update(kwargs)
+        return _paired_result(aggregate=0.25)
+
+    monkeypatch.setattr(cmaes, "score_candidate_paired", _paired)
+
+    evaluation = cmaes.score_prepared_youngs_modulus_structure(
+        prepared,
+        replay_by_key=replay_by_key,
+        scoring=cmaes.YoungsModulusScoringConfig(
+            n_directions=1,
+            hold_aggregation="none",
+            full_trajectory=True,
+            objective="paired",
+            force_weight=4.0,
+            bend_weight=0.5,
+            torque_weight=0.25,
+            position_weight=3.0,
+        ),
+    )
+
+    score = evaluation.scores[0]
+    assert score.aggregate_sinkhorn == pytest.approx(0.25)
+    assert score.per_direction_sinkhorn == {0: pytest.approx(0.25)}
+    assert score.paired_force_rmse_n == pytest.approx(1.5)
+    assert score.paired_bend_rmse_rad == pytest.approx(0.02)
+    assert score.paired_torque_rmse_nm == pytest.approx(0.3)
+    assert score.paired_position_rmse_m == pytest.approx(0.012)
+    assert score.rank == 1
+    assert score.disqualified is False
+    assert seen["force_weight"] == pytest.approx(4.0)
+    assert seen["bend_weight"] == pytest.approx(0.5)
+    assert seen["torque_weight"] == pytest.approx(0.25)
+    assert seen["position_weight"] == pytest.approx(3.0)
+    assert seen["full_trajectory"] is True
+    assert tuple(seen["direction_indices"]) == (0,)
+
+
+def test_score_prepared_paired_missing_direction_disqualifies(
+    monkeypatch: pytest.MonkeyPatch,
+    gt_params: fs.FruitingSystemParams,
+):
+    candidate = cmaes.YoungsModulusCandidate(1.0e8, 1.0e7, 1.0e7)
+    prepared = _prepared_structure(
+        structure_idx=0, candidates=(candidate,), directions=(0,), gt_params=gt_params
+    )
+    replay_by_key = {multi.ReplaySlotKey(0, 0, 0): _dummy_recorded_episode(direction_idx=0)}
+    monkeypatch.setattr(cmaes, "replay_instability_fraction_all_frames", lambda **_k: 0.0)
+    monkeypatch.setattr(
+        cmaes,
+        "score_candidate_paired",
+        lambda **_k: _paired_result(aggregate=float("nan"), missing=(0,)),
+    )
+
+    evaluation = cmaes.score_prepared_youngs_modulus_structure(
+        prepared,
+        replay_by_key=replay_by_key,
+        scoring=cmaes.YoungsModulusScoringConfig(
+            n_directions=1, hold_aggregation="none", objective="paired"
+        ),
+    )
+
+    assert evaluation.scores[0].disqualified is True
+    assert evaluation.scores[0].disqualification_reason == "empty_transition_bag"
+    assert evaluation.scores[0].rank is None
+
+
+def test_scoring_config_rejects_unknown_objective():
+    with pytest.raises(ValueError, match="objective"):
+        cmaes.YoungsModulusScoringConfig(objective="mmd")
+
+
+def test_scoring_config_rejects_paired_with_hold_reduction():
+    with pytest.raises(ValueError, match="paired"):
+        cmaes.YoungsModulusScoringConfig(objective="paired", hold_aggregation="median")

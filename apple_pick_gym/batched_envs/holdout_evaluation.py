@@ -312,6 +312,12 @@ def _normalize_metric_block(block: Mapping[str, Any]) -> dict[str, Any]:
         str(int(k)): _require_finite(float(v), name=f"mae_torque_nm[{k}]")
         for k, v in sorted(per_t.items(), key=lambda item: int(item[0]))
     }
+    # objective="paired" only: frame-paired force RMSE of the scored frames.
+    paired_rmse = block.get("paired_force_rmse_n")
+    if paired_rmse is not None:
+        out["paired_force_rmse_n"] = _require_finite(
+            float(paired_rmse), name="paired_force_rmse_n"
+        )
     return out
 
 
@@ -495,6 +501,7 @@ def _metric_block_from_evaluations(
         "mae_torque_nm": float(np.mean(list(per_t.values()))),
         "per_direction_mae_force_n": per_f,
         "per_direction_mae_torque_nm": per_t,
+        "paired_force_rmse_n": evaluation.scores[0].paired_force_rmse_n,
     }
 
 

@@ -235,13 +235,19 @@ def _proxy_offset_from_episode_meta(
     )
 
 
-def translate_fruiting_worlds(cable: Any, shifts: np.ndarray) -> None:
+def translate_fruiting_worlds(
+    cable: Any,
+    shifts: np.ndarray,
+    *,
+    exclude_bodies: Sequence[int] = (),
+) -> None:
     """Rigidly translate each world's plant by ``shifts[w]`` (``(num_envs, 3)``, m).
 
     Moves every cable body of world ``w`` (``state_0``/``state_1`` and the as-built
     rest ``model.body_q``) together with the world-parent support anchors
     (``joint_X_p``), so all joint residuals are unchanged and a gravity-settled
-    plant stays settled. Velocities are left as they are.
+    plant stays settled. Velocities are left as they are. ``exclude_bodies`` stay put
+    (e.g. the welded apple and gripper proxy, so the plant moves relative to the grasp).
     """
     model = cable.model
     shifts = np.asarray(shifts, dtype=np.float64).reshape(-1, 3)
@@ -254,6 +260,8 @@ def translate_fruiting_worlds(cable: Any, shifts: np.ndarray) -> None:
     body_shift = np.where(
         (body_world >= 0)[:, None], shifts[np.clip(body_world, 0, None)], 0.0
     ).astype(np.float32)
+    if len(exclude_bodies):
+        body_shift[np.asarray(exclude_bodies, dtype=np.int64)] = 0.0
     for arr in (cable.state_0.body_q, cable.state_1.body_q, model.body_q):
         bq = arr.numpy().reshape(-1, 7).copy()
         bq[:, 0:3] += body_shift

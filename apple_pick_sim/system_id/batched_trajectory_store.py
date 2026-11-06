@@ -94,6 +94,12 @@ EPISODE_METADATA_KEYS: tuple[str, ...] = (
     "ft_filter",
     # Real→batched: source frame 0 stamped as hold 0 on converted frame 0.
     "rest_hold_injected",
+    # Real→batched: during-run (frame-0) primary_spur junction; build anchors to it.
+    "rest_junction_pos",
+    # Real→batched --taut-tcp: build moves the settled apple to the grasp by translation.
+    "grasp_transport",
+    # Retaut: real static wrist Fz (mean ft_wrist z, frames 1-5) for the taut lift closure.
+    "static_ft_wrist_z",
 )
 
 

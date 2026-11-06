@@ -56,6 +56,9 @@ from apple_pick_sim.system_id.holdout_gates import (
 from apple_pick_gym.batched_envs.holdout_evaluation import run_holdout_evaluation
 from apple_pick_gym.batched_envs.batched_sysid_cmaes import (
     CMA_OPTIMIZER_CHECKPOINT_FILENAME,
+    DEFAULT_FORCE_WEIGHT,
+    DEFAULT_TORQUE_WEIGHT,
+    SCORING_OBJECTIVES,
     CmaGenerationFailure,
     StructureCmaState,
     SupportKpYoungsCandidate,
@@ -107,6 +110,7 @@ from apple_pick_gym.batched_envs.real_batched_replay_build import (
     real_replay_sim_config,
 )
 from apple_pick_gym.cma_generation_persist import persist_cma_generation_wave_batch
+from apple_pick_sim.system_id.mmd_features import scored_real_ft_column
 from apple_pick_gym.youngs_modulus_cmaes_viz import write_cmaes_visualization_bundle
 from apple_pick_gym.youngs_modulus_overlay_viz import (
     overlay_episodes_from_replay_evaluation,
@@ -172,6 +176,10 @@ _LOG10_2KN_PER_M = math.log10(2.0e3)
 _LOG10_6KN_PER_M = math.log10(6.0e3)
 _LOG10_1500_PER_M = math.log10(1500.0)
 _LOG10_100_PER_M = math.log10(100.0)
+# Real support kp floor. Under ~250 N/m the plant collapses under its own weight before
+# the T anchor (178-271 mm sag on s03, never settling) and the lift closure cannot reach
+# the real static Fz; every well-behaved fit so far lands at 280-1000 N/m.
+_LOG10_300_PER_M = math.log10(300.0)
 _LOG10_1E6_PER_M = 6.0
 _LOG10_ROLL_LO = math.log10(0.5)  # 0.5 N·m/rad
 _LOG10_ROLL_HI = math.log10(2.0)  # 2 N·m/rad
@@ -212,10 +220,11 @@ _CMA_SEARCH_LOG10_UPPER = [
 ]
 
 
-# Real vic_pose: support kp 200–4 kN/m; moduli 100 kPa–10 GPa; roll 0.5–2 N·m/rad;
+# Real vic_pose: support kp 100–4 kN/m (lowered from 200 N/m 2026-10-15: anchored
+# taut-TCP fits pinned it at 200); moduli 100 kPa–10 GPa; roll 0.5–2 N·m/rad;
 # ζ dims linear [0, 1]; primary density 400-1600 kg/m3 (log10 again).
 _REAL_CMA_SEARCH_LOG10_LOWER = [
-    _LOG10_200_PER_M,    # support_kp_log10
+    _LOG10_300_PER_M,    # support_kp_log10
     _LOG10_100KPA,       # spur_E_flex_log10
     _LOG10_100KPA,       # stem_E_flex_log10
     _LOG10_100KPA,       # spur_E_youngs_log10
@@ -635,6 +644,11 @@ def _build_cmaes_report_payload(
     force_magnitude_weight: float = 0.0,
     isolated_eval_waves: bool = True,
     wave_max_attempts: int = DEFAULT_WAVE_MAX_ATTEMPTS,
+    replay_mode: str = "closed_loop",
+    anchor_taut_junction: bool = False,
+    anchor_taut_z_only: bool = False,
+    anchor_taut_lift_m: float = 0.0,
+    anchor_taut_lift_mode: str | None = None,
 ) -> dict[str, Any]:
     counters = counter_totals or {}
     structures: dict[str, Any] = {}
@@ -711,9 +725,24 @@ def _build_cmaes_report_payload(
             "categorical_weight": float(scoring.categorical_weight),
             "delta_weight": float(scoring.delta_weight),
             "full_trajectory": bool(scoring.full_trajectory),
+            "objective": str(scoring.objective),
+            "force_weight": float(scoring.force_weight),
+            "bend_weight": float(scoring.bend_weight),
+            "torque_weight": float(scoring.torque_weight),
+            "position_weight": float(scoring.position_weight),
+            "real_ft_column": scored_real_ft_column(
+                full_trajectory=bool(scoring.full_trajectory)
+            ),
             "force_magnitude_weight": float(force_magnitude_weight),
             "isolated_eval_waves": bool(isolated_eval_waves),
             "wave_max_attempts": int(wave_max_attempts),
+        },
+        "replay": {
+            "mode": str(replay_mode),
+            "anchor_taut_junction": bool(anchor_taut_junction),
+            "anchor_taut_z_only": bool(anchor_taut_z_only),
+            "anchor_taut_lift_m": float(anchor_taut_lift_m),
+            "anchor_taut_lift_mode": anchor_taut_lift_mode,
         },
         "command_status": str(command_status),
         "structures": structures,
@@ -765,6 +794,20 @@ def _nonnegative_int(value: str) -> int:
     if parsed < 0:
         raise argparse.ArgumentTypeError(f"must be >= 0, got {value!r}")
     return parsed
+
+
+def _resolve_scoring_objective(args: argparse.Namespace) -> str:
+    """``--objective`` or the replay-mode default (paired only under tcp_prescribed)."""
+    replay_mode = str(getattr(args, "replay_mode", "closed_loop"))
+    objective = getattr(args, "objective", None)
+    if objective is None:
+        return "paired" if replay_mode == "tcp_prescribed" else "sinkhorn"
+    if objective == "paired" and replay_mode != "tcp_prescribed":
+        raise SystemExit(
+            "--objective paired needs --replay-mode tcp_prescribed: closed-loop replay "
+            "rows do not share the recorded frame's TCP input."
+        )
+    return str(objective)
 
 
 def _make_parser() -> argparse.ArgumentParser:
@@ -908,6 +951,91 @@ def _make_parser() -> argparse.ArgumentParser:
             "reduced ramp state throws away the signal this exists to "
             "capture). Default: off (hold-only, matches prior behavior)."
         ),
+    )
+    p.add_argument(
+        "--replay-mode",
+        choices=["closed_loop", "tcp_prescribed"],
+        default="closed_loop",
+        help=(
+            "How candidate replays drive the plant. closed_loop (default): recorded "
+            "targets through the sim arm. tcp_prescribed: a kinematic arm follows the "
+            "recorded TCP motion (relative to frame 0), so arm-model error (Ki, joint "
+            "friction, task-space inertia) cannot leak into the fitted plant."
+        ),
+    )
+    p.add_argument(
+        "--anchor-taut-junction",
+        action="store_true",
+        default=False,
+        help=(
+            "Taut-TCP datasets: after the free settle, translate each candidate's plant "
+            "so its T junction sits on the logged one (per-candidate lift), instead of "
+            "relying on the dataset's fixed base lift."
+        ),
+    )
+    p.add_argument(
+        "--anchor-taut-z-only",
+        action="store_true",
+        default=False,
+        help=(
+            "With --anchor-taut-junction: shift height only and keep the built x/y "
+            "(the mount can only be raised or lowered)."
+        ),
+    )
+    p.add_argument(
+        "--anchor-taut-lift-m",
+        type=float,
+        default=0.0,
+        help=(
+            "With --anchor-taut-junction: settle the T junction this far (m) above the "
+            "logged one before the grasp, so the apple transport pulls the plant down."
+        ),
+    )
+    p.add_argument(
+        "--anchor-taut-lift-closure",
+        choices=["weight", "force", "force_direction"],
+        default=None,
+        help=(
+            "With --anchor-taut-junction: after the grasp, probe each candidate's static "
+            "stiffness and lift its plant so it carries the apple weight (weight) or the "
+            "dataset's real static wrist Fz (force: one median lift per candidate; "
+            "force_direction: one lift per direction, +/-25 mm so it may also lower). "
+            "Needs retaut static_ft_wrist_z for force modes."
+        ),
+    )
+    p.add_argument(
+        "--objective",
+        choices=list(SCORING_OBJECTIVES),
+        default=None,
+        help=(
+            "CMA fitness. sinkhorn: unpaired transition bags (closed_loop default). "
+            "paired: per-frame force + bend residual against the recorded frame "
+            "(tcp_prescribed default; requires --replay-mode tcp_prescribed)."
+        ),
+    )
+    p.add_argument(
+        "--force-weight",
+        type=float,
+        default=DEFAULT_FORCE_WEIGHT,
+        help="paired objective: weight on the force term (bend is noisier).",
+    )
+    p.add_argument(
+        "--bend-weight",
+        type=float,
+        default=1.0,
+        help="paired objective: weight on the bend-angle term.",
+    )
+    p.add_argument(
+        "--torque-weight",
+        type=float,
+        default=DEFAULT_TORQUE_WEIGHT,
+        help="paired objective: weight on the torque term (0.04 N m scale).",
+    )
+    p.add_argument(
+        "--position-weight",
+        type=float,
+        default=1.0,
+        help="paired objective: weight on absolute woody junction positions (5 mm scale).",
     )
     p.add_argument(
         "--force-magnitude-weight",
@@ -1600,6 +1728,19 @@ def _run(
         max_generations = int(search["max_generations"])
     if max_generations < 1:
         raise SystemExit("max_generations must be >= 1")
+    if getattr(args, "anchor_taut_z_only", False) and not getattr(
+        args, "anchor_taut_junction", False
+    ):
+        raise SystemExit("--anchor-taut-z-only requires --anchor-taut-junction")
+    if float(getattr(args, "anchor_taut_lift_m", 0.0)) != 0.0 and not getattr(
+        args, "anchor_taut_junction", False
+    ):
+        raise SystemExit("--anchor-taut-lift-m requires --anchor-taut-junction")
+    if getattr(args, "anchor_taut_lift_closure", None) is not None:
+        if not getattr(args, "anchor_taut_junction", False):
+            raise SystemExit("--anchor-taut-lift-closure requires --anchor-taut-junction")
+        if float(getattr(args, "anchor_taut_lift_m", 0.0)) != 0.0:
+            raise SystemExit("--anchor-taut-lift-closure and --anchor-taut-lift-m are exclusive")
     population_size = search["population_size"]
     if population_size is not None:
         population_size = int(population_size)
@@ -1684,6 +1825,9 @@ def _run(
 
     settle_config = _settle_config_kwargs(args=args)
     dynamic_apple = bool(getattr(args, "dynamic_apple", True))
+    replay_mode = str(getattr(args, "replay_mode", "closed_loop"))
+    # Data semantics stay ``mode``; ``replay_mode`` only picks how the plant is driven.
+    real_controller_mode = "tcp_pose" if replay_mode == "tcp_prescribed" else "vic_pose"
     if mode == "vic_pose":
         control_hz = control_hz_from_episode_metadata(
             episode_meta,
@@ -1706,9 +1850,13 @@ def _run(
             settle_gravity_ramp=bool(settle_config.get("settle_gravity_ramp")),
             post_grasp_settle_substeps=CMA_POST_GRASP_SETTLE_SUBSTEPS,
             bootstrap_joint_q=bootstrap_joint_q,
-            controller_mode="vic_pose",
+            controller_mode=real_controller_mode,
             control_hz=control_hz,
             dynamic_apple=dynamic_apple,
+            anchor_taut_junction=bool(getattr(args, "anchor_taut_junction", False)),
+            anchor_taut_z_only=bool(getattr(args, "anchor_taut_z_only", False)),
+            anchor_taut_lift_m=float(getattr(args, "anchor_taut_lift_m", 0.0)),
+            anchor_taut_lift_mode=getattr(args, "anchor_taut_lift_closure", None),
         )
         replay_sim_config = real_replay_sim_config(
             num_envs=1,
@@ -1721,7 +1869,7 @@ def _run(
             settle_gravity_ramp=bool(settle_config.get("settle_gravity_ramp")),
             post_grasp_settle_substeps=CMA_POST_GRASP_SETTLE_SUBSTEPS,
             bootstrap_joint_q=bootstrap_joint_q,
-            controller_mode="vic_pose",
+            controller_mode=real_controller_mode,
             control_hz=control_hz,
             dynamic_apple=dynamic_apple,
         )
@@ -1732,6 +1880,7 @@ def _run(
             control_hz=control_hz,
             device=device,
             settle_config=settle_config,
+            replay_mode=replay_mode,
         )
         replay_sim_config = build_sim_config(num_envs=1, ranges=ranges, **settle_config)
     replay_context = build_cma_replay_context_from_cli(
@@ -1758,8 +1907,18 @@ def _run(
         episode_meta=episode_meta if mode == "vic_pose" else None,
         enable_self_collisions=bool(getattr(args, "enable_self_collision", False)),
         dynamic_apple=dynamic_apple,
+        replay_mode=replay_mode,
+        anchor_taut_junction=bool(getattr(args, "anchor_taut_junction", False)),
+        anchor_taut_z_only=bool(getattr(args, "anchor_taut_z_only", False)),
+        anchor_taut_lift_m=float(getattr(args, "anchor_taut_lift_m", 0.0)),
+        anchor_taut_lift_mode=getattr(args, "anchor_taut_lift_closure", None),
     )
     scoring = YoungsModulusScoringConfig(
+        objective=_resolve_scoring_objective(args),
+        force_weight=float(getattr(args, "force_weight", DEFAULT_FORCE_WEIGHT)),
+        bend_weight=float(getattr(args, "bend_weight", 1.0)),
+        torque_weight=float(getattr(args, "torque_weight", DEFAULT_TORQUE_WEIGHT)),
+        position_weight=float(getattr(args, "position_weight", 1.0)),
         use_median=args.use_median is True,
         hold_id_onehot=bool(args.hold_id_onehot),
         pool_directions=bool(args.pool_directions),
@@ -1882,6 +2041,11 @@ def _run(
             ),
             isolated_eval_waves=bool(use_isolated_eval_waves),
             wave_max_attempts=int(getattr(args, "wave_max_attempts", DEFAULT_WAVE_MAX_ATTEMPTS)),
+            replay_mode=replay_mode,
+            anchor_taut_junction=bool(getattr(args, "anchor_taut_junction", False)),
+            anchor_taut_z_only=bool(getattr(args, "anchor_taut_z_only", False)),
+            anchor_taut_lift_m=float(getattr(args, "anchor_taut_lift_m", 0.0)),
+            anchor_taut_lift_mode=getattr(args, "anchor_taut_lift_closure", None),
         )
         _write_cmaes_report_atomic(report_path, payload)
 
@@ -2237,6 +2401,7 @@ def _run(
                     write_match_metrics=bool(args.write_match_metrics),
                     dataset_path=str(args.dataset),
                     cma_seed=int(base_seed),
+                    replay_mode=replay_mode,
                 )
             except Exception as exc:
                 exit_nonzero = True

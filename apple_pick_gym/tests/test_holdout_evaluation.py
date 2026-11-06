@@ -502,3 +502,21 @@ def test_write_match_metrics_file_is_atomic(tmp_path: Path):
     assert out.is_file()
     loaded = json.loads(out.read_text(encoding="utf-8"))
     assert loaded["tree"] == "s04"
+
+
+def test_metric_block_keeps_optional_paired_force_rmse():
+    from apple_pick_gym.batched_envs.holdout_evaluation import _normalize_metric_block
+
+    block = {
+        "eligible_mean_sinkhorn": 1.0,
+        "mae_force_n": 0.1,
+        "mae_torque_nm": 0.02,
+        "per_direction_mae_force_n": {0: 0.1},
+        "per_direction_mae_torque_nm": {0: 0.02},
+    }
+    assert "paired_force_rmse_n" not in _normalize_metric_block(block)
+    out = _normalize_metric_block({**block, "paired_force_rmse_n": 1.25})
+    assert out["paired_force_rmse_n"] == pytest.approx(1.25)
+    assert "paired_force_rmse_n" not in _normalize_metric_block(
+        {**block, "paired_force_rmse_n": None}
+    )

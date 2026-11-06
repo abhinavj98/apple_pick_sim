@@ -22,7 +22,9 @@ features scored from them. `docs/ROADMAP.md` owns delivery status and next work.
 > `ft_wrist_raw − ft_wrist_baseline` again). Convert keeps world-rotated
 > `ft_wrist` as an unfiltered 30 Hz block-mean and writes a separate
 > `ft_wrist_lpf` series (zero-phase Butterworth, default 10 Hz, then the same
-> block-mean). Scoring uses `ft_wrist_lpf` when present. Never convert an
+> block-mean). Hold-only scoring uses `ft_wrist_lpf` when present;
+> `full_trajectory` scoring uses the unfiltered `ft_wrist` (the LPF has no sim
+> counterpart and would read as extra damping on ramps). Never convert an
 > uncorrected `*_robot.parquet`.
 >
 > Sim `ft_wrist` is already the plant TCP wrench. Gym copies
@@ -129,7 +131,7 @@ CMA pair `J=2`, `mmd_features.CMA_WOODY_JUNCTIONS` is
 
 | Offset | Field | Dimensions | Meaning |
 | ------ | ----- | ---------- | ------- |
-| 0:6 | `ft_wrist` | 6 | World-frame force then torque, env-on-robot, about TCP. Real GT uses `ft_wrist_lpf` when that column is present; candidate replay always uses live `ft_wrist`. |
+| 0:6 | `ft_wrist` | 6 | World-frame force then torque, env-on-robot, about TCP. Real GT uses `ft_wrist_lpf` when that column is present (hold-only scoring; `full_trajectory` uses `ft_wrist`); candidate replay always uses live `ft_wrist`. |
 | 6:12 | `tcp_velocity` | 6 | Linear then angular TCP velocity |
 | 12:15 | `tcp_pos` | 3 | TCP world position |
 | 15:18 | `tcp_rotvec` | 3 | Frame-0 relative axis-angle from bag `tcp_quat` xyzw (\(\phi=\log(q_0^{-1}q_t)\), hemisphere-aligned) |
@@ -171,7 +173,9 @@ with the same geometry:
    writes `ft_wrist_lpf`: the same world wrench after a 10 Hz `filtfilt`, then
    the same block-mean to `collection.control_hz`. Scoring
    (`mmd_features.scored_ft_wrist` / `build_state_matrix`) uses `ft_wrist_lpf`
-   when present; `raw_ft_wrist` remains diagnostic only, unfiltered.
+   when present, except under `full_trajectory`, which scores the unfiltered
+   `ft_wrist` (`cmaes_report.json` records `scoring.real_ft_column`);
+   `raw_ft_wrist` remains diagnostic only, unfiltered.
 2. **No sim filter and no sim tare.**
    Candidate replay uses its live world-frame plant harvest as `ft_wrist`.
    There is no score-time F/T transform, no simulated EMA/LPF, and no unloaded
@@ -311,6 +315,32 @@ pooled optimizer context plus physical-direction diagnostics;
 returns pooled fitness (or a transition-count weighted per-direction aggregate
 when pooling is disabled).
 
+**Paired objective (`--objective paired`, default under
+`--replay-mode tcp_prescribed`).** When the sim TCP follows the recorded TCP,
+replay row *k* and recorded row *k* share the same plant input, so
+`paired_residual.score_candidate_paired` scores the plant frame by frame instead
+of as unpaired bags. It scores **force (3), torque (3), absolute woody junction
+positions (3 per junction) and bend angles**. Each residual is divided by a scale
+(force 0.4 N, torque 0.04 N·m, position 5 mm, bend 0.05 rad) and passed through a
+Huber loss (knee `PAIRED_HUBER_DELTA` = 5 scale units). The torque scale is about
+13 % of the ~0.3 N·m real torque, matching the force scale against ~3 N. The terms
+are weighted by `--force-weight` (default 2), `--torque-weight` (default 0.1),
+`--position-weight` (default 1) and `--bend-weight` (default 1). At these defaults
+the last s02 lift12 best candidate splits about 48/38/13/1 % before the torque
+down-weight. Torque is kept low because its error mostly reflects the grasp lever
+arm, not plant stiffness. Absolute positions include constant build-geometry
+offsets (about 6 mm at the spur junction and 21 mm at the stem junction on s02),
+which CMA will also pull on. The prescribed TCP channels are not scored.
+The frames scored are hold frames, plus move_out under `full_trajectory`, and only
+those stable on both sides. The fitness is the frame-weighted mean over directions,
+and it fills the same `aggregate_sinkhorn` slot, so ranking, penalties and the
+holdout baseline-vs-fitted comparison are unchanged. A direction with no scorable
+frame disqualifies the candidate. `paired_force_rmse_n`, `paired_torque_rmse_nm`, `paired_position_rmse_m` and
+`paired_bend_rmse_rad` are reported per candidate, per generation (`best_eligible_paired_*`) and in the
+holdout metric blocks. There is no sim F/T filter and no force-bias term: real
+`ft_wrist` is tared (EMA−EMA against an apple-free replay), so a constant force
+residual is plant error. `paired` under `closed_loop` is rejected.
+
 `mmd.biased_mmd2` remains available for offline diagnostics. Its helper path in
 `apple_pick_gym/batched_envs/batched_sysid_mmd_grid.py` is stale and is not the
 production optimization contract. Do not infer current scoring behavior from
@@ -423,6 +453,7 @@ woody starts and ends. Those properties must not be copied into
 | `mmd_features.build_state_matrix`, `build_transition_features_by_direction`, `combine_transition_features` | State and transition rows |
 | `mmd.fit_gt_normalization`, `apply_normalization` | GT mean plus fixed physical scale |
 | `wasserstein.prepare_gt_wasserstein_scoring_context`, `score_candidate_wasserstein_complete`, `sinkhorn_distance` | Production Sinkhorn context and score |
+| `paired_residual.score_candidate_paired`, `paired_residual_from_states`, `paired_frame_mask` | Paired per-frame force, torque, position and bend fitness for `tcp_prescribed` |
 | `holdout_gates.magnitude_ratio_ok`, `trend_pearson_ok`, `signed_parallel_series`, `tcp_displacement_along_pull` | Holdout magnitude/trend reductions; \(x_{\mathrm{hold0}}\) = first hold frame (rest hold after default convert inject) |
 | `apple_pick_gym/batched_envs/holdout_evaluation.py` — `cartesian_ft_mae`, `direction_verification` | Diagnostic Cartesian MAE; torque folded into `force_magnitude_ok` |
 | `batched_trajectory_store.BatchedEpisodeWriter`, `BatchedSysIdDataset` | Batched Parquet write/load contract |
@@ -440,6 +471,9 @@ Key tests:
 - `apple_pick_sim/tests/test_wasserstein.py` — per-direction and pooled
   contexts, completeness, singleton bags, direction one-hots, and
   `include_delta` / `categorical_weight` contract mismatches.
+- `apple_pick_sim/tests/test_paired_residual.py` — force, torque, position and
+  bend terms (TCP never scored), weights, Huber knee, both-side stable mask, missing direction, frame-count
+  mismatch.
 - `apple_pick_sim/tests/test_holdout_gates.py` — seed-17 split, factor-of-3
   magnitude, Pearson ≥ 0.5, zero-variance deferral, signed \(F_\parallel\),
   first-hold \(x_{\mathrm{hold0}}\).

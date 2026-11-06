@@ -33,6 +33,11 @@ from apple_pick_sim.system_id.batched_digital_twin_init import (
 )
 from apple_pick_sim.system_id.holdout_gates import FORCE_FLOOR_N
 from apple_pick_sim.system_id.mmd_features import mean_hold_block_errors
+from apple_pick_sim.system_id.paired_residual import (
+    DEFAULT_FORCE_WEIGHT,
+    DEFAULT_TORQUE_WEIGHT,
+    score_candidate_paired,
+)
 from apple_pick_sim.system_id.wasserstein import (
     WassersteinScoringContext,
     prepare_gt_wasserstein_scoring_context,
@@ -203,10 +208,24 @@ def youngs_modulus_values_match(
     *,
     log10_atol: float = 1e-9,
 ) -> bool:
-    return all(
-        math.isclose(math.log10(a), math.log10(b), rel_tol=0.0, abs_tol=log10_atol)
-        for a, b in zip(left, right, strict=True)
-    )
+    """True when every slot matches: positive values in log10, unset slots as unset.
+
+    Optional slots (axial moduli, roll kp, ζ, density) are ``None`` when unset; a
+    slot set on one side only is a mismatch. ζ slots are linear in ``[0, 1]`` and
+    may be exactly 0, so non-positive values compare by absolute tolerance.
+    """
+
+    def _slot_match(a: float | None, b: float | None) -> bool:
+        if a is None or b is None:
+            return a is None and b is None
+        a, b = float(a), float(b)
+        if a > 0.0 and b > 0.0:
+            return math.isclose(
+                math.log10(a), math.log10(b), rel_tol=0.0, abs_tol=log10_atol
+            )
+        return math.isclose(a, b, rel_tol=0.0, abs_tol=log10_atol)
+
+    return all(_slot_match(a, b) for a, b in zip(left, right, strict=True))
 
 
 def maybe_include_gt_candidate(
@@ -969,6 +988,9 @@ def create_structure_cma_optimizer(
     return es, effective_seed, rng
 
 
+SCORING_OBJECTIVES = ("sinkhorn", "paired")
+
+
 @dataclass(frozen=True)
 class YoungsModulusScoringConfig:
     use_median: bool = True
@@ -982,15 +1004,35 @@ class YoungsModulusScoringConfig:
     categorical_weight: float = 100.0
     delta_weight: float = 1.0
     full_trajectory: bool = False
+    # "sinkhorn": unpaired transition bags. "paired": per-frame force + bend residual,
+    # valid only when replay row k shares recorded row k's input (tcp_prescribed).
+    objective: str = "sinkhorn"
+    force_weight: float = DEFAULT_FORCE_WEIGHT
+    bend_weight: float = 1.0
+    torque_weight: float = DEFAULT_TORQUE_WEIGHT
+    position_weight: float = 1.0
 
     def __post_init__(self) -> None:
-        if not self.full_trajectory:
-            return
+        if self.objective not in SCORING_OBJECTIVES:
+            raise ValueError(
+                f"objective must be one of {SCORING_OBJECTIVES}, got {self.objective!r}"
+            )
+        for name in ("force_weight", "bend_weight", "torque_weight", "position_weight"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
         resolved_hold_reduce = (
             str(self.hold_aggregation)
             if self.hold_aggregation is not None
             else ("median" if self.use_median else "none")
         )
+        if self.objective == "paired" and resolved_hold_reduce != "none":
+            raise ValueError(
+                "objective='paired' scores every frame and needs hold-reduction "
+                f"'none', got resolved={resolved_hold_reduce!r}"
+            )
+        if not self.full_trajectory:
+            return
         if resolved_hold_reduce != "none":
             raise ValueError(
                 "full_trajectory=True requires hold-reduction to resolve to "
@@ -1135,6 +1177,10 @@ def _eligible_mean_hold_summary(
         "best_eligible_mean_hold_torque_err_nm": _attr_best("mean_hold_torque_err_nm"),
         "best_eligible_mean_hold_woody_start_m": _attr_best("mean_hold_woody_start_m"),
         "best_eligible_mean_hold_woody_bend_rad": _attr_best("mean_hold_woody_bend_rad"),
+        "best_eligible_paired_force_rmse_n": _attr_best("paired_force_rmse_n"),
+        "best_eligible_paired_bend_rmse_rad": _attr_best("paired_bend_rmse_rad"),
+        "best_eligible_paired_torque_rmse_nm": _attr_best("paired_torque_rmse_nm"),
+        "best_eligible_paired_position_rmse_m": _attr_best("paired_position_rmse_m"),
     }
 
 
@@ -1159,6 +1205,12 @@ class YoungsModulusCandidateScore:
     per_direction_mean_hold_woody_bend_rad: dict[int, float | None] | None = None
     per_direction_mean_hold_force_norm_n: dict[int, dict[str, float | None]] | None = None
     per_direction_mean_hold_torque_norm_nm: dict[int, dict[str, float | None]] | None = None
+    # objective="paired" only: frame-paired RMSE over the scored frames.
+    paired_force_rmse_n: float | None = None
+    paired_bend_rmse_rad: float | None = None
+    per_direction_paired_force_rmse_n: dict[int, float] | None = None
+    paired_torque_rmse_nm: float | None = None
+    paired_position_rmse_m: float | None = None
 
 
 @dataclass
@@ -1364,33 +1416,63 @@ def score_prepared_youngs_modulus_structure(
             )
             disqualification_reason = "replay_instability" if disqualified else None
 
-            w_result = score_candidate_wasserstein_complete(
-                candidate_index=local_candidate_idx,
-                stiffnesses=_candidate_stiffness_diagnostics(candidate),
-                gt_context=prepared.gt_context,
-                replay_observations=replay_eps,
-                device=scoring.device,
-                pool_directions=bool(scoring.pool_directions),
-                **_wasserstein_kwargs_from_scoring(
-                    scoring, scoring_n_directions=scoring_n_directions
-                ),
-            )
-            if int(w_result.candidate_index) != local_candidate_idx:
-                raise RuntimeError(
-                    "Wasserstein scorer candidate index mismatch: "
-                    f"expected {local_candidate_idx}, got {w_result.candidate_index}"
+            paired_fields: dict[str, Any] = {}
+            if scoring.objective == "paired":
+                p_result = score_candidate_paired(
+                    candidate_index=local_candidate_idx,
+                    stiffnesses=_candidate_stiffness_diagnostics(candidate),
+                    recorded_episodes=prepared.recorded_episodes,
+                    replay_observations=replay_eps,
+                    direction_indices=prepared.direction_indices,
+                    full_trajectory=bool(scoring.full_trajectory),
+                    force_weight=float(scoring.force_weight),
+                    bend_weight=float(scoring.bend_weight),
+                    torque_weight=float(scoring.torque_weight),
+                    position_weight=float(scoring.position_weight),
                 )
-            if w_result.missing_directions:
+                fitness = float(p_result.aggregate)
+                per_direction_fitness = dict(p_result.per_direction)
+                missing_directions = tuple(p_result.missing_directions)
+                paired_fields = {
+                    "paired_force_rmse_n": float(p_result.force_rmse_n),
+                    "paired_bend_rmse_rad": float(p_result.bend_rmse_rad),
+                    "per_direction_paired_force_rmse_n": dict(
+                        p_result.per_direction_force_rmse_n
+                    ),
+                    "paired_torque_rmse_nm": float(p_result.torque_rmse_nm),
+                    "paired_position_rmse_m": float(p_result.position_rmse_m),
+                }
+            else:
+                w_result = score_candidate_wasserstein_complete(
+                    candidate_index=local_candidate_idx,
+                    stiffnesses=_candidate_stiffness_diagnostics(candidate),
+                    gt_context=prepared.gt_context,
+                    replay_observations=replay_eps,
+                    device=scoring.device,
+                    pool_directions=bool(scoring.pool_directions),
+                    **_wasserstein_kwargs_from_scoring(
+                        scoring, scoring_n_directions=scoring_n_directions
+                    ),
+                )
+                if int(w_result.candidate_index) != local_candidate_idx:
+                    raise RuntimeError(
+                        "Wasserstein scorer candidate index mismatch: "
+                        f"expected {local_candidate_idx}, got {w_result.candidate_index}"
+                    )
+                fitness = float(w_result.aggregate_sinkhorn)
+                per_direction_fitness = dict(w_result.per_direction_sinkhorn)
+                missing_directions = tuple(w_result.missing_directions)
+            if missing_directions:
                 disqualified = True
                 if disqualification_reason is None:
                     expected = set(prepared.gt_context.expected_directions)
-                    missing = {int(direction) for direction in w_result.missing_directions}
+                    missing = {int(direction) for direction in missing_directions}
                     disqualification_reason = (
                         "empty_transition_bag"
                         if expected and missing == expected
                         else "missing_directions"
                     )
-            aggregate_sinkhorn = float(w_result.aggregate_sinkhorn)
+            aggregate_sinkhorn = fitness
             if not math.isfinite(aggregate_sinkhorn):
                 disqualified = True
                 if disqualification_reason is None:
@@ -1424,7 +1506,7 @@ def score_prepared_youngs_modulus_structure(
                 candidate_index=local_candidate_idx,
                 candidate=candidate,
                 aggregate_sinkhorn=aggregate_sinkhorn,
-                per_direction_sinkhorn=dict(w_result.per_direction_sinkhorn),
+                per_direction_sinkhorn=per_direction_fitness,
                 instability_fraction=float(instability_fraction),
                 disqualified=bool(disqualified),
                 disqualification_reason=disqualification_reason,
@@ -1434,6 +1516,7 @@ def score_prepared_youngs_modulus_structure(
                     and youngs_modulus_values_match(candidate, prepared.gt_candidate)
                 ),
                 **hold_errors,
+                **paired_fields,
             )
         )
 
@@ -1470,6 +1553,11 @@ def score_prepared_youngs_modulus_structure(
             per_direction_mean_hold_woody_bend_rad=score.per_direction_mean_hold_woody_bend_rad,
             per_direction_mean_hold_force_norm_n=score.per_direction_mean_hold_force_norm_n,
             per_direction_mean_hold_torque_norm_nm=score.per_direction_mean_hold_torque_norm_nm,
+            paired_force_rmse_n=score.paired_force_rmse_n,
+            paired_bend_rmse_rad=score.paired_bend_rmse_rad,
+            per_direction_paired_force_rmse_n=score.per_direction_paired_force_rmse_n,
+            paired_torque_rmse_nm=score.paired_torque_rmse_nm,
+            paired_position_rmse_m=score.paired_position_rmse_m,
         )
         for score in provisional
     ]
@@ -2799,6 +2887,11 @@ def structure_cma_report_snapshot(
                         "per_direction_mean_hold_woody_bend_rad": score.per_direction_mean_hold_woody_bend_rad,
                         "per_direction_mean_hold_force_norm_n": score.per_direction_mean_hold_force_norm_n,
                         "per_direction_mean_hold_torque_norm_nm": score.per_direction_mean_hold_torque_norm_nm,
+                        "paired_force_rmse_n": score.paired_force_rmse_n,
+                        "paired_bend_rmse_rad": score.paired_bend_rmse_rad,
+                        "per_direction_paired_force_rmse_n": score.per_direction_paired_force_rmse_n,
+                        "paired_torque_rmse_nm": score.paired_torque_rmse_nm,
+                        "paired_position_rmse_m": score.paired_position_rmse_m,
                     }
                     for score in record.raw_scores
                 ],

@@ -1968,6 +1968,11 @@ def test_structure_report_snapshot_includes_mean_hold_errors_on_raw_scores():
                     per_direction_mean_hold_woody_bend_rad={0: 0.03},
                     per_direction_mean_hold_force_norm_n={0: {"real": 4.0, "sim": 3.0}},
                     per_direction_mean_hold_torque_norm_nm={0: {"real": 0.5, "sim": 0.4}},
+                    paired_force_rmse_n=1.25,
+                    paired_bend_rmse_rad=0.04,
+                    paired_torque_rmse_nm=0.3,
+                    paired_position_rmse_m=0.012,
+                    per_direction_paired_force_rmse_n={0: 1.25},
                 ),
             ),
             penalized_fitness=(2.0,),
@@ -1998,6 +2003,13 @@ def test_structure_report_snapshot_includes_mean_hold_errors_on_raw_scores():
     summary = snapshot["generations"][0]["score_summary"]
     assert summary["eligible_mean_hold_force_err_n"] == pytest.approx(1.5)
     assert summary["best_eligible_mean_hold_force_err_n"] == pytest.approx(1.5)
+    assert raw["paired_force_rmse_n"] == pytest.approx(1.25)
+    assert raw["paired_bend_rmse_rad"] == pytest.approx(0.04)
+    assert summary["best_eligible_paired_force_rmse_n"] == pytest.approx(1.25)
+    assert summary["best_eligible_paired_bend_rmse_rad"] == pytest.approx(0.04)
+    assert raw["paired_torque_rmse_nm"] == pytest.approx(0.3)
+    assert summary["best_eligible_paired_torque_rmse_nm"] == pytest.approx(0.3)
+    assert summary["best_eligible_paired_position_rmse_m"] == pytest.approx(0.012)
 
 
 # --- Task 6: support-k_p CMA vector semantics ---

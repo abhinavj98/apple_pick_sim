@@ -312,6 +312,12 @@ def _normalize_metric_block(block: Mapping[str, Any]) -> dict[str, Any]:
         str(int(k)): _require_finite(float(v), name=f"mae_torque_nm[{k}]")
         for k, v in sorted(per_t.items(), key=lambda item: int(item[0]))
     }
+    # objective="paired" only: frame-paired force RMSE of the scored frames.
+    paired_rmse = block.get("paired_force_rmse_n")
+    if paired_rmse is not None:
+        out["paired_force_rmse_n"] = _require_finite(
+            float(paired_rmse), name="paired_force_rmse_n"
+        )
     return out
 
 
@@ -495,6 +501,7 @@ def _metric_block_from_evaluations(
         "mae_torque_nm": float(np.mean(list(per_t.values()))),
         "per_direction_mae_force_n": per_f,
         "per_direction_mae_torque_nm": per_t,
+        "paired_force_rmse_n": evaluation.scores[0].paired_force_rmse_n,
     }
 
 
@@ -603,6 +610,7 @@ def run_holdout_evaluation(
     write_match_metrics: bool = True,
     dataset_path: str | Path | None = None,
     cma_seed: int | None = None,
+    replay_mode: str = "closed_loop",
 ) -> tuple[dict[str, Any], list[str]]:
     """Evaluate val baseline/fitted, build report, write overlays; return failures."""
     if state.final_evaluation is None:
@@ -735,5 +743,6 @@ def run_holdout_evaluation(
         val_overlay_paths=overlay_paths,
         val_verification_by_direction=val_verification,
     )
+    report["replay"] = {"mode": str(replay_mode)}
     write_holdout_report(output_dir, report)
     return report, holdout_gate_failures(report)

@@ -471,6 +471,11 @@ def _score_to_metadata(
         "per_direction_mean_hold_woody_bend_rad": score.per_direction_mean_hold_woody_bend_rad,
         "per_direction_mean_hold_force_norm_n": score.per_direction_mean_hold_force_norm_n,
         "per_direction_mean_hold_torque_norm_nm": score.per_direction_mean_hold_torque_norm_nm,
+        "paired_force_rmse_n": score.paired_force_rmse_n,
+        "paired_bend_rmse_rad": score.paired_bend_rmse_rad,
+        "per_direction_paired_force_rmse_n": score.per_direction_paired_force_rmse_n,
+        "paired_torque_rmse_nm": score.paired_torque_rmse_nm,
+        "paired_position_rmse_m": score.paired_position_rmse_m,
     }
 
 

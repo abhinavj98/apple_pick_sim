@@ -209,6 +209,36 @@ def _resolve_rod_directions(
     return spur_dir, stem_dir, "manual_catalog_angles"
 
 
+def build_spur_tip(
+    snap: dict[str, Any],
+    parts: dict[str, Any],
+    *,
+    primary_dir: tuple[float, float, float],
+) -> tuple[np.ndarray, str]:
+    """Spur tip as the plant build makes it: junction + catalog spur length along the
+    build's spur direction (manual catalog angles when present, else the marker chord).
+
+    Returns ``(tip_xyz, direction_source)``. Taut closures must use this tip, not the
+    spur-end marker direction, or the built stem starts slack or stretched.
+    """
+    start9 = np.asarray(snap["woody_part_start_pos"], dtype=np.float64).reshape(9)
+    end9 = np.asarray(snap["woody_part_end_pos"], dtype=np.float64).reshape(9)
+    junction = start9[0:3]
+    spur_end = end9[0:3]
+    chord_spur = _unit(spur_end - junction, field="spur_direction")
+    chord_stem = _unit(
+        coerce_xyz(snap["apple_pos"], field="apple_pos") - spur_end, field="stem_direction"
+    )
+    spur_dir, _stem_dir, source = _resolve_rod_directions(
+        primary_dir=primary_dir,
+        parts=parts,
+        chord_spur_dir=chord_spur,
+        chord_stem_dir=chord_stem,
+    )
+    length = float(parts["spur"]["length_m"])
+    return junction + length * np.asarray(spur_dir, dtype=np.float64), source
+
+
 @dataclass(frozen=True)
 class PreGraspMappedGeometry:
     """Geometry extracted from real pre_grasp_geometry for plant rebuild."""
@@ -293,10 +323,14 @@ def _fruiting_base_from_lengthened_or_rest(
     primary_dir: tuple[float, float, float],
     primary_radius_m: float,
     rest_snapshot_source: str,
+    prefer_lengthened: bool = True,
 ) -> tuple[tuple[float, float, float], float, np.ndarray, str, str]:
-    """Prefer lengthened_snapshot T; else rest/snapshot spur-start centerline."""
+    """Prefer lengthened_snapshot T; else rest/snapshot spur-start centerline.
+
+    ``prefer_lengthened=False`` always uses the rest (during-run) T junction.
+    """
     lengthened = pre.get("lengthened_snapshot")
-    if _snapshot_has_woody(lengthened):
+    if prefer_lengthened and _snapshot_has_woody(lengthened):
         assert isinstance(lengthened, dict)
         spur_start, spur_chord_dir = _woody_spur_start_and_chord_dir(lengthened)
         fruiting_base = surface_to_centerline(
@@ -334,8 +368,16 @@ def map_pre_grasp_geometry(
     *,
     primary_dir: tuple[float, float, float],
     strict: bool = False,
+    apple_pose_override: tuple[Any, Any] | None = None,
+    prefer_lengthened_base: bool = True,
 ) -> PreGraspMappedGeometry:
-    """Map Branch/Spur/Apple shared_endpoints pre-grasp into rod geometry."""
+    """Map Branch/Spur/Apple shared_endpoints pre-grasp into rod geometry.
+
+    ``apple_pose_override`` (``(pos, quat_xyzw)``) replaces the snapshot apple
+    marker for the taut closure, stem direction and apple orientation, e.g. the
+    apple derived from the logged robot TCP. ``prefer_lengthened_base=False``
+    places the primary on the during-run T junction instead of the lengthened one.
+    """
     topo = meta.get("topology") or {}
     names = list(topo.get("junction_names") or [])
     if names != ["Branch", "Spur", "Apple"] or not topo.get("shared_endpoints"):
@@ -360,8 +402,12 @@ def map_pre_grasp_geometry(
     if float(np.linalg.norm(spur_end - start9[6:9])) > 1e-4:
         raise ValueError("Spur endpoint mismatch between part0 end and part2 start")
 
-    apple_pos = coerce_xyz(snap["apple_pos"], field="apple_pos")
-    apple_quat_xyzw = _apple_quat_from_snapshot(snap)
+    if apple_pose_override is not None:
+        apple_pos = coerce_xyz(apple_pose_override[0], field="apple_pose_override")
+        apple_quat_xyzw = tuple(float(x) for x in apple_pose_override[1])
+    else:
+        apple_pos = coerce_xyz(snap["apple_pos"], field="apple_pos")
+        apple_quat_xyzw = _apple_quat_from_snapshot(snap)
 
     bend = np.asarray(
         snap.get("woody_bending_angles", [0.0, 0.0, 0.0]), dtype=np.float64
@@ -396,6 +442,7 @@ def map_pre_grasp_geometry(
         primary_dir=primary_dir,
         primary_radius_m=primary_r,
         rest_snapshot_source=snap_source,
+        prefer_lengthened=prefer_lengthened_base,
     )
 
     rod_density_diag: dict[str, dict[str, Any]] = {}
@@ -489,6 +536,9 @@ def map_pre_grasp_geometry(
         return abs(measured - catalog) / abs(catalog)
 
     diagnostics: dict[str, Any] = {
+        "apple_pose_source": (
+            "override" if apple_pose_override is not None else snap_source
+        ),
         "spur_chord_length_m": spur_chord,
         "stem_spur_to_com_m": spur_to_com,
         "stem_chord_length_m": stem_chord,
@@ -618,10 +668,18 @@ def fruiting_params_from_pre_grasp_meta(
     *,
     fixture_path: str | Path,
     strict: bool = False,
+    apple_pose_override: tuple[Any, Any] | None = None,
+    prefer_lengthened_base: bool = True,
 ) -> tuple[FruitingSystemParams, tuple[float, float, float], dict[str, Any]]:
     """Build ``FruitingSystemParams`` + base + diagnostics from metadata dict."""
     primary_dir = primary_direction_from_fixture(fixture_path)
-    mapped = map_pre_grasp_geometry(meta, primary_dir=primary_dir, strict=strict)
+    mapped = map_pre_grasp_geometry(
+        meta,
+        primary_dir=primary_dir,
+        strict=strict,
+        apple_pose_override=apple_pose_override,
+        prefer_lengthened_base=prefer_lengthened_base,
+    )
     directions = {
         "primary": primary_dir,
         "spur": mapped.spur_direction,

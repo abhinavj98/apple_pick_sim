@@ -283,6 +283,7 @@ def _write_synthetic_real(
     ft_wrist_raw_frames: list[list[float]] | None = None,
     tcp_velocity_frames: list[list[float]] | None = None,
     tcp_pos_frames: list[list[float]] | None = None,
+    post_grasp_apple_offset_xyz: list[float] | None = None,
 ) -> None:
     """Minimal real-episode-shaped parquet for native pre/post → batched meta."""
     branch = [0.0, 1.0, 0.6]
@@ -445,6 +446,15 @@ def _write_synthetic_real(
             "woody_bending_angles": [0.0, 0.0, 0.0],
             "apple_pos": len_apple.tolist(),
             "apple_pose_4x4": _identity_pose_4x4(len_apple.tolist()),
+        }
+    if post_grasp_apple_offset_xyz is not None:
+        moved = (
+            np.asarray(apple_pos, dtype=np.float64)
+            + np.asarray(post_grasp_apple_offset_xyz, dtype=np.float64)
+        ).tolist()
+        dataset_metadata["post_grasp_geometry"]["snapshot"] = {
+            "apple_pos": moved,
+            "apple_pose_4x4": _identity_pose_4x4(moved),
         }
     if camera_to_base_4x4 is not None:
         dataset_metadata["camera_to_base_4x4_used"] = camera_to_base_4x4
@@ -1769,8 +1779,11 @@ def _write_folder_parquet(
     dump_direction_index: int | None = None,
     dump_control_hz: float | None = None,
     n_rows: int = 330,
+    post_grasp_apple_offset_xyz: list[float] | None = None,
 ) -> None:
     kw = _folder_export_action_kw()
+    if post_grasp_apple_offset_xyz is not None:
+        kw = {**kw, "post_grasp_apple_offset_xyz": post_grasp_apple_offset_xyz}
     if dump_control_hz is not None:
         kw = {**kw, "dump_control_hz": dump_control_hz, "n_rows": n_rows}
     _write_synthetic_real(
@@ -2038,3 +2051,482 @@ def test_convert_cli_input_dir_does_not_require_input():
         mod.build_parser().parse_args(
             ["--input", "x.parquet", "--input-dir", "/tmp/s09", "--dataset-out", "out"]
         )
+
+
+def _export_marker_outlier_tree(tmp_path: Path, *, apple_from_tcp: bool):
+    from apple_pick_sim.system_id.batched_trajectory_store import BatchedSysIdDataset
+    from apple_pick_sim.system_id.real_to_batched_sysid import (
+        export_real_tree_folder_to_batched_dataset,
+    )
+
+    src_dir = tmp_path / "s09"
+    src_dir.mkdir()
+    for d in range(3):
+        _write_folder_parquet(
+            src_dir / f"s09-d{d:02d}.parquet",
+            d,
+            # d01's apple marker is 10 mm off; the logged TCP is identical everywhere.
+            post_grasp_apple_offset_xyz=[0.0, 0.01, 0.0] if d == 1 else None,
+        )
+    out = tmp_path / f"batched_{apple_from_tcp}"
+    export_real_tree_folder_to_batched_dataset(
+        src_dir,
+        fixture_path=VARIANCE,
+        output_dir=out,
+        overwrite=True,
+        apple_from_tcp=apple_from_tcp,
+    )
+    return BatchedSysIdDataset(out)
+
+
+def test_folder_convert_apple_from_tcp_ignores_marker_outlier(tmp_path: Path):
+    from apple_pick_sim.system_id.real_post_grasp_plan import taut_apple_radius_from_tcp
+    from apple_pick_sim.system_id.real_to_batched_sysid import DEFAULT_APPLE_STANDOFF_M
+
+    ds = _export_marker_outlier_tree(tmp_path, apple_from_tcp=True)
+    c = DEFAULT_APPLE_STANDOFF_M
+    # Synthetic tree: TCP (0, 0.9, 0.4) with identity quat (tool z = world z),
+    # frame-0 spur tip (0, 1, 0.5), stem 0.065 m.
+    r = taut_apple_radius_from_tcp(
+        [0.0, 0.9, 0.4], [0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.5],
+        stem_length_m=0.065, standoff_m=c,
+    )
+    for d in range(3):
+        meta = ds.load_episode_metadata(0, d)
+        np.testing.assert_allclose(meta["initial_apple_pos"], [0.0, 0.9, 0.4 + r + c], atol=1e-9)
+        np.testing.assert_allclose(meta["weld_reference_pos"], meta["initial_apple_pos"])
+        np.testing.assert_allclose(meta["initial_apple_quat"], [0.0, 0.0, 0.0, 1.0], atol=1e-9)
+        assert meta["apple_radius"] == pytest.approx(r, abs=1e-12)
+        params = json.loads(meta["fruiting_system_params"])
+        assert params["apple_radius"] == pytest.approx(r, abs=1e-12)
+    report = ds.manifest["collection"]["apple_from_tcp"]
+    assert report["standoff_m"] == pytest.approx(c)
+    assert report["apple_radius_m"] == pytest.approx(r, abs=1e-12)
+    assert set(report["apple_radius_by_direction_mm"]) == {"0", "1", "2"}
+    assert report["marker_vs_tcp_apple_mm"]["1"] > report["marker_vs_tcp_apple_mm"]["0"]
+
+
+def test_folder_convert_without_apple_from_tcp_keeps_marker(tmp_path: Path):
+    ds = _export_marker_outlier_tree(tmp_path, apple_from_tcp=False)
+    meta = ds.load_episode_metadata(0, 1)
+    np.testing.assert_allclose(meta["initial_apple_pos"], [0.0, 0.96, 0.38], atol=1e-9)
+    assert "apple_from_tcp" not in ds.manifest["collection"]
+
+
+def test_folder_convert_writes_rest_junction_pos(tmp_path: Path):
+    ds = _export_marker_outlier_tree(tmp_path, apple_from_tcp=False)
+    for d in range(3):
+        meta = ds.load_episode_metadata(0, d)
+        np.testing.assert_allclose(meta["rest_junction_pos"], [0.0, 1.0, 0.6], atol=1e-12)
+
+
+def test_folder_convert_taut_tcp_preset(tmp_path: Path):
+    from apple_pick_sim.system_id.batched_trajectory_store import BatchedSysIdDataset
+    from apple_pick_sim.system_id.real_post_grasp_plan import taut_apple_radius_from_tcp
+    from apple_pick_sim.system_id.real_pre_grasp_params import load_dataset_metadata
+    from apple_pick_sim.system_id.real_to_batched_sysid import (
+        GRASP_TRANSPORT_TRANSLATE_ONLY,
+        TAUT_TCP_APPLE_STANDOFF_M,
+        export_real_tree_folder_to_batched_dataset,
+    )
+
+    src_dir = tmp_path / "s09"
+    src_dir.mkdir()
+    for d in range(3):
+        _write_folder_parquet(
+            src_dir / f"s09-d{d:02d}.parquet",
+            d,
+            post_grasp_apple_offset_xyz=[0.0, 0.01, 0.0] if d == 1 else None,
+        )
+    out_taut = tmp_path / "taut"
+    export_real_tree_folder_to_batched_dataset(
+        src_dir, fixture_path=VARIANCE, output_dir=out_taut, overwrite=True, taut_tcp=True
+    )
+    out_tcp = tmp_path / "tcp"
+    export_real_tree_folder_to_batched_dataset(
+        src_dir, fixture_path=VARIANCE, output_dir=out_tcp, overwrite=True, apple_from_tcp=True
+    )
+    ds = BatchedSysIdDataset(out_taut)
+    ds_tcp = BatchedSysIdDataset(out_tcp)
+
+    # Synthetic tree: TCP (0, 0.9, 0.4), identity quat (tool z = world z); during-run
+    # T junction (0, 1, 0.6) and spur end (0, 1, 0.5), so the spur chord points -Z.
+    parts = load_dataset_metadata(src_dir / "s09-d00.parquet")["pre_grasp_geometry"]["parts"]
+    tip = np.array([0.0, 1.0, 0.6]) - float(parts["spur"]["length_m"]) * np.array([0.0, 0.0, 1.0])
+    c = TAUT_TCP_APPLE_STANDOFF_M
+    r = taut_apple_radius_from_tcp(
+        [0.0, 0.9, 0.4], [0.0, 0.0, 0.0, 1.0], tip,
+        stem_length_m=float(parts["stem"]["length_m"]) + float(parts["spur"]["radius_m"]),
+        standoff_m=c,
+    )
+
+    report = ds.manifest["collection"]["apple_from_tcp"]
+    assert ds.manifest["collection"]["geometry_mode"] == "taut_tcp"
+    assert report["radius_reduce"] == "min"
+    assert report["catalog_spur_tip"] is True
+    assert report["standoff_m"] == pytest.approx(c)
+    assert report["apple_radius_m"] == pytest.approx(r, abs=1e-12)
+    assert 1e3 * r == pytest.approx(min(report["apple_radius_by_direction_mm"].values()))
+    for d in range(3):
+        meta = ds.load_episode_metadata(0, d)
+        assert meta["grasp_transport"] == GRASP_TRANSPORT_TRANSLATE_ONLY
+        np.testing.assert_allclose(meta["initial_apple_pos"], [0.0, 0.9, 0.4 + r + c], atol=1e-9)
+        assert meta["apple_radius"] == pytest.approx(r, abs=1e-12)
+        assert "grasp_transport" not in ds_tcp.load_episode_metadata(0, d)
+    # Taut base is the during-run T junction without the sag lift: it differs from the
+    # lengthened-snapshot base used by --apple-from-tcp.
+    base_taut = np.asarray(ds.load_episode_metadata(0, 0)["fruiting_base_pos"])
+    base_tcp = np.asarray(ds_tcp.load_episode_metadata(0, 0)["fruiting_base_pos"])
+    assert not np.allclose(base_taut, base_tcp, atol=1e-6)
+
+
+def test_folder_convert_taut_tcp_base_lift_raises_base_z(tmp_path: Path):
+    from apple_pick_sim.system_id.batched_trajectory_store import BatchedSysIdDataset
+    from apple_pick_sim.system_id.real_to_batched_sysid import (
+        export_real_tree_folder_to_batched_dataset,
+    )
+
+    src_dir = tmp_path / "s09"
+    src_dir.mkdir()
+    for d in range(2):
+        _write_folder_parquet(src_dir / f"s09-d{d:02d}.parquet", d)
+    bases = {}
+    for lift in (0.0, 0.007):
+        out = tmp_path / f"taut_{lift}"
+        export_real_tree_folder_to_batched_dataset(
+            src_dir, fixture_path=VARIANCE, output_dir=out, overwrite=True,
+            taut_tcp=True, base_lift_m=lift,
+        )
+        ds = BatchedSysIdDataset(out)
+        bases[lift] = np.asarray(ds.load_episode_metadata(0, 0)["fruiting_base_pos"])
+        assert ds.manifest["collection"]["apple_from_tcp"]["base_lift_m"] == pytest.approx(lift)
+    np.testing.assert_allclose(bases[0.007] - bases[0.0], [0.0, 0.0, 0.007], atol=1e-12)
+    with pytest.raises(ValueError, match="requires taut_tcp"):
+        export_real_tree_folder_to_batched_dataset(
+            src_dir, fixture_path=VARIANCE, output_dir=tmp_path / "x", overwrite=True,
+            base_lift_m=0.007,
+        )
+
+
+def _leaning_snap_and_parts(*, manual: bool):
+    junction = np.array([0.0, 1.0, 0.6])
+    lean = np.array([0.02, 0.04, -0.09])  # marker chord leans ~25 deg off vertical
+    snap = {
+        "woody_part_start_pos": [*junction, *(junction + lean), *(junction + lean)],
+        "woody_part_end_pos": [*(junction + lean), *(junction + lean), *(junction + lean + [0, 0, -0.05])],
+        "apple_pos": list(junction + lean + [0, 0, -0.1]),
+    }
+    parts = {
+        "spur": {"length_m": 0.08, "radius_m": 0.0025},
+        "stem": {"length_m": 0.015, "radius_m": 0.0009},
+    }
+    if manual:
+        parts["spur"]["manual_spur_angle_deg"] = 90.0
+        parts["stem"]["manual_stem_angle_deg"] = 0.0
+    return junction, lean, snap, parts
+
+
+def test_build_spur_tip_follows_chord_without_catalog_angles():
+    from apple_pick_sim.system_id.real_pre_grasp_params import build_spur_tip
+
+    junction, lean, snap, parts = _leaning_snap_and_parts(manual=False)
+    tip, source = build_spur_tip(snap, parts, primary_dir=(1.0, 0.0, 0.0))
+    assert source == "woody_chords"
+    np.testing.assert_allclose(tip, junction + 0.08 * lean / np.linalg.norm(lean), atol=1e-12)
+
+
+def test_build_spur_tip_uses_catalog_angles_like_the_build():
+    from apple_pick_sim.system_id.real_pre_grasp_params import (
+        build_spur_tip,
+        rod_directions_from_manual_catalog_angles,
+    )
+
+    junction, _lean, snap, parts = _leaning_snap_and_parts(manual=True)
+    tip, source = build_spur_tip(snap, parts, primary_dir=(1.0, 0.0, 0.0))
+    spur_dir, _ = rod_directions_from_manual_catalog_angles(
+        (1.0, 0.0, 0.0), spur_angle_deg=90.0, stem_angle_deg=0.0
+    )
+    assert source == "manual_catalog_angles"
+    np.testing.assert_allclose(spur_dir, [0.0, 0.0, -1.0], atol=1e-12)
+    np.testing.assert_allclose(tip, junction + 0.08 * np.asarray(spur_dir), atol=1e-12)
+
+
+def test_retaut_converted_dataset_resolves_radius_against_built_spur_tip(tmp_path: Path):
+    import json as _json
+
+    import pyarrow.parquet as _pq
+
+    from apple_pick_sim.system_id.batched_trajectory_store import (
+        BatchedSysIdDataset,
+        episode_metadata_to_schema_metadata,
+        schema_metadata_to_episode_metadata,
+    )
+    from apple_pick_sim.system_id.real_post_grasp_plan import (
+        apple_pose_at_tcp,
+        taut_apple_radius_from_tcp,
+    )
+    from apple_pick_sim.system_id.real_to_batched_sysid import (
+        TAUT_TCP_APPLE_STANDOFF_M,
+        export_real_tree_folder_to_batched_dataset,
+        retaut_converted_dataset,
+    )
+
+    src_dir = tmp_path / "s09"
+    src_dir.mkdir()
+    for d in range(3):
+        _write_folder_parquet(src_dir / f"s09-d{d:02d}.parquet", d)
+    taut = tmp_path / "taut"
+    export_real_tree_folder_to_batched_dataset(
+        src_dir, fixture_path=VARIANCE, output_dir=taut, overwrite=True, taut_tcp=True
+    )
+    before = BatchedSysIdDataset(taut)
+    f0 = before.load_episode_metadata(0, 0)["fruiting_system_params"]
+    f0 = _json.loads(f0) if isinstance(f0, str) else f0
+    mass = 4.0 / 3.0 * np.pi * f0["apple_radius"] ** 3 * f0["apple_density"]
+
+    # Same geometry: re-solving against the built tip reproduces the converter radius.
+    same = tmp_path / "same"
+    report = retaut_converted_dataset(taut, same)
+    assert report["apple_radius_m"] == pytest.approx(f0["apple_radius"], rel=1e-9)
+
+    # Tilt the built spur in every episode: the re-solve must follow the built tip.
+    tilted_dir = np.array([0.0, 0.3, -1.0]) / np.linalg.norm([0.0, 0.3, -1.0])
+    for p in sorted((taut / "episodes").glob("*.parquet")):
+        table = _pq.read_table(p)
+        meta = schema_metadata_to_episode_metadata(table.schema.metadata)
+        f = meta["fruiting_system_params"]
+        as_str = isinstance(f, str)
+        f = _json.loads(f) if as_str else f
+        f["spur"]["direction"] = list(tilted_dir)
+        meta["fruiting_system_params"] = _json.dumps(f) if as_str else f
+        _pq.write_table(
+            table.replace_schema_metadata(episode_metadata_to_schema_metadata(meta)), p
+        )
+    out = tmp_path / "retaut"
+    report = retaut_converted_dataset(taut, out)
+    ds = BatchedSysIdDataset(out)
+    c = TAUT_TCP_APPLE_STANDOFF_M
+    radii = []
+    for d in range(3):
+        meta = BatchedSysIdDataset(taut).load_episode_metadata(0, d)
+        f = meta["fruiting_system_params"]
+        f = _json.loads(f) if isinstance(f, str) else f
+        tip = np.asarray(meta["rest_junction_pos"]) + f["spur"]["length"] * tilted_dir
+        radii.append(
+            taut_apple_radius_from_tcp(
+                meta["initial_tcp_pos"], meta["initial_tcp_quat"], tip,
+                stem_length_m=f["stem"]["length"] + f["spur"]["radius"], standoff_m=c,
+            )
+        )
+    r = min(radii)
+    assert report["apple_radius_m"] == pytest.approx(r, rel=1e-9)
+    assert report["spur_tip_source"] == "built_spur"
+    for d in range(3):
+        meta = ds.load_episode_metadata(0, d)
+        f = meta["fruiting_system_params"]
+        f = _json.loads(f) if isinstance(f, str) else f
+        assert meta["apple_radius"] == pytest.approx(r, rel=1e-9)
+        assert f["apple_radius"] == pytest.approx(r, rel=1e-9)
+        # weight is kept: mass = rho * 4/3 pi r^3
+        assert 4.0 / 3.0 * np.pi * r**3 * f["apple_density"] == pytest.approx(mass, rel=1e-9)
+        pos, _ = apple_pose_at_tcp(meta["initial_tcp_pos"], meta["initial_tcp_quat"], r, c)
+        np.testing.assert_allclose(meta["initial_apple_pos"], pos, atol=1e-12)
+        np.testing.assert_allclose(meta["weld_reference_pos"], pos, atol=1e-12)
+    assert ds.manifest["collection"]["apple_from_tcp"]["apple_radius_m"] == pytest.approx(r)
+
+
+def test_retaut_roll_spur_to_logged_reclocks_spur_and_stem_about_primary(tmp_path: Path):
+    import json as _json
+
+    import pyarrow as _pa
+    import pyarrow.parquet as _pq
+
+    from apple_pick_sim.system_id.batched_trajectory_store import BatchedSysIdDataset
+    from apple_pick_sim.system_id.real_post_grasp_plan import taut_apple_radius_from_tcp
+    from apple_pick_sim.system_id.real_to_batched_sysid import (
+        TAUT_TCP_APPLE_STANDOFF_M,
+        export_real_tree_folder_to_batched_dataset,
+        retaut_converted_dataset,
+    )
+
+    src_dir = tmp_path / "s09"
+    src_dir.mkdir()
+    for d in range(3):
+        _write_folder_parquet(src_dir / f"s09-d{d:02d}.parquet", d)
+    taut = tmp_path / "taut"
+    export_real_tree_folder_to_batched_dataset(
+        src_dir, fixture_path=VARIANCE, output_dir=taut, overwrite=True, taut_tcp=True
+    )
+    # Logged spur chords lean 10/12/14 deg about the primary (+x) toward +y, plus an
+    # out-of-plane x lean a roll cannot remove. Frame 0 (injected rest hold) leans 40 deg.
+    for d, deg in enumerate((10.0, 12.0, 14.0)):
+        path = taut / "episodes" / f"s00_d{d:02d}.parquet"
+        table = _pq.read_table(path)
+        t_rows = np.asarray(table.column("woody_start__primary_spur").to_pylist())
+        a = np.radians(deg)
+        chord = 0.08 * np.array([0.01, np.sin(a), -np.cos(a)])
+        tips = t_rows + chord
+        a0 = np.radians(40.0)
+        tips[0] = t_rows[0] + 0.08 * np.array([0.0, np.sin(a0), -np.cos(a0)])
+        i = table.schema.get_field_index("woody_start__spur_stem")
+        table = table.set_column(
+            i, "woody_start__spur_stem", _pa.array(tips.tolist(), type=table.schema.field(i).type)
+        )
+        _pq.write_table(table, path)
+    before = BatchedSysIdDataset(taut)
+    f_before = before.load_episode_metadata(0, 0)["fruiting_system_params"]
+    f_before = _json.loads(f_before) if isinstance(f_before, str) else f_before
+    primary = np.asarray(f_before["primary"]["direction"], dtype=np.float64)
+    np.testing.assert_allclose(primary, [1.0, 0.0, 0.0], atol=1e-12)
+
+    out = tmp_path / "rolled"
+    report = retaut_converted_dataset(taut, out, roll_spur_to_logged=True)
+    assert report["spur_roll_about_primary_deg"] == pytest.approx(12.0, abs=1e-6)
+    assert sorted(report["spur_roll_by_direction_deg"].values()) == pytest.approx(
+        [10.0, 12.0, 14.0], abs=1e-6
+    )
+    rot = np.radians(12.0)
+    rx = np.array(
+        [[1.0, 0.0, 0.0], [0.0, np.cos(rot), -np.sin(rot)], [0.0, np.sin(rot), np.cos(rot)]]
+    )
+    ds = BatchedSysIdDataset(out)
+    radii = []
+    for d in range(3):
+        meta_before = before.load_episode_metadata(0, d)
+        fb = meta_before["fruiting_system_params"]
+        fb = _json.loads(fb) if isinstance(fb, str) else fb
+        meta = ds.load_episode_metadata(0, d)
+        f = meta["fruiting_system_params"]
+        f = _json.loads(f) if isinstance(f, str) else f
+        spur = rx @ np.asarray(fb["spur"]["direction"])
+        np.testing.assert_allclose(f["spur"]["direction"], spur, atol=1e-9)
+        np.testing.assert_allclose(
+            f["stem"]["direction"], rx @ np.asarray(fb["stem"]["direction"]), atol=1e-9
+        )
+        np.testing.assert_allclose(f["primary"]["direction"], primary, atol=1e-12)
+        tip = np.asarray(meta["rest_junction_pos"]) + f["spur"]["length"] * spur
+        radii.append(
+            taut_apple_radius_from_tcp(
+                meta["initial_tcp_pos"], meta["initial_tcp_quat"], tip,
+                stem_length_m=f["stem"]["length"] + f["spur"]["radius"],
+                standoff_m=TAUT_TCP_APPLE_STANDOFF_M,
+            )
+        )
+    assert report["apple_radius_m"] == pytest.approx(min(radii), rel=1e-9)
+    assert ds.manifest["collection"]["apple_from_tcp"]["spur_roll_about_primary_deg"] == (
+        pytest.approx(12.0, abs=1e-6)
+    )
+    # Default keeps the built directions.
+    plain = retaut_converted_dataset(taut, tmp_path / "plain")
+    assert "spur_roll_about_primary_deg" not in plain
+
+
+def test_retaut_apple_from_logged_places_apple_on_marker_and_closes_per_episode(tmp_path: Path):
+    import json as _json
+
+    import pyarrow as _pa
+    import pyarrow.parquet as _pq
+
+    from apple_pick_sim.system_id.batched_trajectory_store import BatchedSysIdDataset
+    from apple_pick_sim.system_id.real_to_batched_sysid import (
+        export_real_tree_folder_to_batched_dataset,
+        retaut_converted_dataset,
+    )
+
+    src_dir = tmp_path / "s09"
+    src_dir.mkdir()
+    for d in range(3):
+        _write_folder_parquet(src_dir / f"s09-d{d:02d}.parquet", d)
+    taut = tmp_path / "taut"
+    export_real_tree_folder_to_batched_dataset(
+        src_dir, fixture_path=VARIANCE, output_dir=taut, overwrite=True, taut_tcp=True
+    )
+    src = BatchedSysIdDataset(taut)
+    logged: dict[int, np.ndarray] = {}
+    for d in range(3):
+        meta = src.load_episode_metadata(0, d)
+        f = meta["fruiting_system_params"]
+        f = _json.loads(f) if isinstance(f, str) else f
+        tip = np.asarray(meta["rest_junction_pos"]) + f["spur"]["length"] * np.asarray(
+            f["spur"]["direction"]
+        )
+        span = f["stem"]["length"] + f["spur"]["radius"]
+        # Logged apple centre (frames 1-5) at span + 30/32/34 mm from the built tip;
+        # frame 0 (injected rest hold) is far off and must be ignored.
+        logged[d] = tip + np.array([0.01, 0.02, -1.0]) / np.linalg.norm([0.01, 0.02, -1.0]) * (
+            span + 0.030 + 0.002 * d
+        )
+        path = taut / "episodes" / f"s00_d{d:02d}.parquet"
+        table = _pq.read_table(path)
+        rows = np.tile(logged[d], (table.num_rows, 1))
+        rows[0] += 0.05
+        i = table.schema.get_field_index("apple_pos")
+        table = table.set_column(
+            i, "apple_pos", _pa.array(rows.tolist(), type=table.schema.field(i).type)
+        )
+        _pq.write_table(table, path)
+    f0 = src.load_episode_metadata(0, 0)["fruiting_system_params"]
+    f0 = _json.loads(f0) if isinstance(f0, str) else f0
+    mass = 4.0 / 3.0 * np.pi * f0["apple_radius"] ** 3 * f0["apple_density"]
+
+    out = tmp_path / "logged"
+    report = retaut_converted_dataset(taut, out, apple_from_logged=True)
+    assert report["apple_source"] == "logged_marker"
+    assert report["radius_reduce"] == "per_episode"
+    ds = BatchedSysIdDataset(out)
+    for d in range(3):
+        meta = ds.load_episode_metadata(0, d)
+        f = meta["fruiting_system_params"]
+        f = _json.loads(f) if isinstance(f, str) else f
+        np.testing.assert_allclose(meta["initial_apple_pos"], logged[d], atol=1e-9)
+        np.testing.assert_allclose(meta["weld_reference_pos"], logged[d], atol=1e-9)
+        assert meta["apple_radius"] == pytest.approx(0.030 + 0.002 * d, abs=1e-9)
+        assert f["apple_radius"] == pytest.approx(0.030 + 0.002 * d, abs=1e-9)
+        assert 4.0 / 3.0 * np.pi * f["apple_radius"] ** 3 * f["apple_density"] == pytest.approx(
+            mass, rel=1e-9
+        )
+    assert report["apple_radius_by_direction_mm"] == pytest.approx(
+        {"0": 30.0, "1": 32.0, "2": 34.0}, abs=1e-6
+    )
+    # The real static wrist Fz (frames 1-5 of ft_wrist) rides along for the lift closure.
+    for d in range(3):
+        table = _pq.read_table(taut / "episodes" / f"s00_d{d:02d}.parquet")
+        ft = np.asarray(table.column("ft_wrist").to_pylist(), dtype=np.float64)
+        meta = ds.load_episode_metadata(0, d)
+        assert meta["static_ft_wrist_z"] == pytest.approx(float(ft[1:6, 2].mean()), abs=1e-9)
+
+
+def test_retaut_converts_apple_from_tcp_dataset_to_taut(tmp_path: Path):
+    from apple_pick_sim.system_id.batched_trajectory_store import BatchedSysIdDataset
+    from apple_pick_sim.system_id.real_to_batched_sysid import (
+        GRASP_TRANSPORT_TRANSLATE_ONLY,
+        TAUT_TCP_APPLE_STANDOFF_M,
+        export_real_tree_folder_to_batched_dataset,
+        retaut_converted_dataset,
+    )
+
+    src_dir = tmp_path / "s09"
+    src_dir.mkdir()
+    for d in range(3):
+        _write_folder_parquet(src_dir / f"s09-d{d:02d}.parquet", d)
+    taut, tcp = tmp_path / "taut", tmp_path / "tcp"
+    export_real_tree_folder_to_batched_dataset(
+        src_dir, fixture_path=VARIANCE, output_dir=taut, overwrite=True, taut_tcp=True
+    )
+    export_real_tree_folder_to_batched_dataset(
+        src_dir, fixture_path=VARIANCE, output_dir=tcp, overwrite=True, apple_from_tcp=True
+    )
+    with pytest.raises(ValueError, match="translate-only"):
+        retaut_converted_dataset(tcp, tmp_path / "refused")
+    rep_taut = retaut_converted_dataset(taut, tmp_path / "a")
+    rep_tcp = retaut_converted_dataset(tcp, tmp_path / "b", from_apple_from_tcp=True)
+    assert rep_tcp["standoff_m"] == pytest.approx(TAUT_TCP_APPLE_STANDOFF_M)
+    assert rep_tcp["apple_radius_m"] == pytest.approx(rep_taut["apple_radius_m"], rel=1e-9)
+    assert rep_tcp["base_requires_anchor"] is True
+    a, b = BatchedSysIdDataset(tmp_path / "a"), BatchedSysIdDataset(tmp_path / "b")
+    assert b.manifest["collection"]["geometry_mode"] == "taut_tcp"
+    for d in range(3):
+        ma, mb = a.load_episode_metadata(0, d), b.load_episode_metadata(0, d)
+        assert mb["grasp_transport"] == GRASP_TRANSPORT_TRANSLATE_ONLY
+        np.testing.assert_allclose(mb["initial_apple_pos"], ma["initial_apple_pos"], atol=1e-12)
+        assert mb["apple_radius"] == pytest.approx(ma["apple_radius"], rel=1e-9)

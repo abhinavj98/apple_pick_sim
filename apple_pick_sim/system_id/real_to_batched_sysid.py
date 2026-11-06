@@ -46,6 +46,15 @@ _DEFAULT_CONTROL_HZ = 15.0
 DEFAULT_TARGET_CONTROL_HZ = 30.0
 DEFAULT_FT_LPF_CUTOFF_HZ = 10.0
 DEFAULT_FT_LPF_ORDER = 4
+# --apple-from-tcp: apple surface sits this far beyond the TCP along tool +Z.
+# Fitted from consistent-marker directions (2026-10-12): s08 12.5, s09 12.6,
+# s10 8.2 mm; pooled median of s08+s09+s10 (n=20) = 12.3 mm.
+DEFAULT_APPLE_STANDOFF_M = 0.0123
+# --taut-tcp: apple surface 2 mm beyond the TCP along tool +Z (rig gripper seat).
+TAUT_TCP_APPLE_STANDOFF_M = 0.002
+# Episode-meta marker read by the replay build: after the free settle, move the
+# apple to the logged grasp by translation only (keep its settled rotation).
+GRASP_TRANSPORT_TRANSLATE_ONLY = "translate_only"
 _TREE_PARQUET_RE = re.compile(r"(?P<tree>s\d+)-d(?P<dir>\d+)\.parquet")
 
 # Convert-time primary T-junction lift: rest snapshot base is sagged vs lengthened.
@@ -410,11 +419,19 @@ def build_episode_metadata_from_real(
     *,
     fixture_path: str | Path,
     weld_direction_sign: float = 1.0,
+    apple_pose_override: tuple[Any, Any] | None = None,
+    taut_tcp: bool = False,
+    base_lift_m: float = 0.0,
 ) -> dict[str, Any]:
     """Build batched-style episode metadata from one real-world parquet episode.
 
     Uses the same pre/post builders as ``example_view_pre_grasp_settle.py`` so
     converted metadata matches the settle-viewer twin (rebuild + grasp init).
+    ``apple_pose_override`` (``(pos, quat_xyzw)``) replaces the logged apple
+    marker at grasp for the taut closure and the weld. ``taut_tcp`` builds the
+    primary on the during-run T junction raised by ``base_lift_m`` in +Z (instead of
+    the mass-gated sag lift) and marks the episode for a translate-only grasp
+    transport at build.
     """
     path = Path(input_path)
     fixture = Path(fixture_path)
@@ -424,12 +441,16 @@ def build_episode_metadata_from_real(
     # Lazy imports avoid a cycle with real_pre_grasp_params → this module.
     from apple_pick_sim.system_id.real_post_grasp_plan import post_grasp_plan_from_metadata
     from apple_pick_sim.system_id.real_pre_grasp_params import (
-        fruiting_params_from_pre_grasp_parquet,
+        fruiting_params_from_pre_grasp_meta,
         load_dataset_metadata,
+        select_pre_grasp_woody_snapshot,
     )
 
-    params, base_pos, diagnostics = fruiting_params_from_pre_grasp_parquet(
-        path, fixture_path=fixture
+    params, base_pos, diagnostics = fruiting_params_from_pre_grasp_meta(
+        load_dataset_metadata(path),
+        fixture_path=fixture,
+        apple_pose_override=apple_pose_override,
+        prefer_lengthened_base=not taut_tcp,
     )
     if params.apple_radius is None:
         raise ValueError("native pre-grasp params missing apple_radius")
@@ -438,14 +459,22 @@ def build_episode_metadata_from_real(
         raise ValueError(
             "pre-grasp diagnostics missing apple_mass_kg; cannot apply sag base-Z offset"
         )
-    base_pos = raise_fruiting_base_pos_for_sag(
-        base_pos, apple_mass_kg=float(apple_mass)
-    )
+    if taut_tcp:
+        base_pos = (
+            float(base_pos[0]),
+            float(base_pos[1]),
+            float(base_pos[2]) + float(base_lift_m),
+        )
+    else:
+        base_pos = raise_fruiting_base_pos_for_sag(
+            base_pos, apple_mass_kg=float(apple_mass)
+        )
     dm = load_dataset_metadata(path)
     plan = post_grasp_plan_from_metadata(
         dm,
         apple_radius_m=float(params.apple_radius),
         emit_warnings=True,
+        apple_pose_override=apple_pose_override,
     )
 
     table = pq.read_table(path)
@@ -504,6 +533,14 @@ def build_episode_metadata_from_real(
         "weld_reference_pos": list(apple_pos),
         "weld_reference_quat": list(apple_quat),
     }
+    rest_snap, _ = select_pre_grasp_woody_snapshot(dm.get("pre_grasp_geometry") or {})
+    # During-run (frame-0) primary_spur junction; build sag-shift target.
+    meta["rest_junction_pos"] = [
+        float(x)
+        for x in np.asarray(rest_snap["woody_part_start_pos"], dtype=np.float64).reshape(9)[0:3]
+    ]
+    if taut_tcp:
+        meta["grasp_transport"] = GRASP_TRANSPORT_TRANSLATE_ONLY
     cam = camera_to_base_4x4_from_dataset_metadata(dm)
     if cam is not None:
         meta["camera_to_base_4x4"] = cam
@@ -803,6 +840,322 @@ def _rod_geometry_signature(params_blob: Any) -> tuple[Any, ...]:
     return tuple(sig)
 
 
+def _tcp_derived_apple_poses(
+    discovered: list[tuple[Path, int]],
+    *,
+    standoff_m: float,
+    radius_reduce: str = "median",
+    catalog_spur_tip: bool = False,
+    fixture_path: str | Path | None = None,
+) -> tuple[dict[int, tuple[Any, Any]], float, dict[str, Any]]:
+    """Per-direction grasped apple at ``tcp + (r_tree + c)·z_tool`` and its report.
+
+    The apple marker reads up to ~45 mm too deep along the camera ray, so the
+    grasped apple comes from the logged TCP: each direction's taut radius is
+    solved against its frame-0 spur tip (:func:`taut_apple_radius_from_tcp`) and
+    the tree reduces them with ``radius_reduce``: ``"median"``, or ``"min"`` (the
+    largest radius that leaves no direction slack; the rest start stretched).
+
+    ``catalog_spur_tip`` puts the spur tip where the build makes it
+    (:func:`~apple_pick_sim.system_id.real_pre_grasp_params.build_spur_tip`: catalog
+    spur length along the build's spur direction, the manual catalog angles when
+    present) instead of at the spur-end marker, and adds the spur radius to the stem
+    span, matching how the build attaches the stem. Requires ``fixture_path`` (primary
+    direction). Closing against the leaning marker chord while the build hangs the spur
+    from the catalog angles left s02's stems 2–5 mm slack at the grasp.
+    """
+    if radius_reduce not in ("median", "min"):
+        raise ValueError(f"radius_reduce must be 'median' or 'min', got {radius_reduce!r}")
+    from apple_pick_sim.system_id.real_post_grasp_plan import (
+        apple_pose_at_tcp,
+        post_grasp_plan_from_metadata,
+        taut_apple_radius_from_tcp,
+    )
+    from apple_pick_sim.system_id.real_pre_grasp_params import (
+        build_spur_tip,
+        primary_direction_from_fixture,
+        select_pre_grasp_woody_snapshot,
+    )
+
+    primary_dir = None
+    if catalog_spur_tip:
+        if fixture_path is None:
+            raise ValueError("catalog_spur_tip requires fixture_path (primary direction)")
+        primary_dir = primary_direction_from_fixture(fixture_path)
+    tip_sources: set[str] = set()
+    rows = []
+    for path, direction_idx in discovered:
+        dm = _load_dataset_metadata(path)
+        # Radius only feeds plan warnings; the logged TCP and marker are what we need.
+        plan = post_grasp_plan_from_metadata(dm, apple_radius_m=1.0, emit_warnings=False)
+        pre = dm.get("pre_grasp_geometry") or {}
+        snap, _ = select_pre_grasp_woody_snapshot(pre)
+        parts = pre["parts"]
+        spur_tip = np.asarray(snap["woody_part_end_pos"], dtype=np.float64).reshape(9)[0:3]
+        stem_span = float(parts["stem"]["length_m"])
+        if catalog_spur_tip:
+            assert primary_dir is not None
+            spur_tip, tip_source = build_spur_tip(snap, parts, primary_dir=primary_dir)
+            tip_sources.add(tip_source)
+            stem_span += float(parts["spur"]["radius_m"])
+        radius = taut_apple_radius_from_tcp(
+            plan.tcp_pos,
+            plan.tcp_quat_xyzw,
+            spur_tip,
+            stem_length_m=stem_span,
+            standoff_m=float(standoff_m),
+        )
+        rows.append((int(direction_idx), plan, radius))
+    radii = [radius for _, _, radius in rows]
+    r_tree = float(np.min(radii) if radius_reduce == "min" else np.median(radii))
+    overrides: dict[int, tuple[Any, Any]] = {}
+    marker_mm: dict[str, float] = {}
+    for direction_idx, plan, _ in rows:
+        pose = apple_pose_at_tcp(plan.tcp_pos, plan.tcp_quat_xyzw, r_tree, standoff_m)
+        overrides[direction_idx] = pose
+        marker_mm[str(direction_idx)] = 1e3 * float(
+            np.linalg.norm(np.asarray(plan.apple_pos_measured) - np.asarray(pose[0]))
+        )
+    report = {
+        "standoff_m": float(standoff_m),
+        "radius_reduce": radius_reduce,
+        "catalog_spur_tip": bool(catalog_spur_tip),
+        "spur_tip_direction_source": sorted(tip_sources) if tip_sources else None,
+        "apple_radius_m": r_tree,
+        "apple_radius_by_direction_mm": {
+            str(direction_idx): 1e3 * radius for direction_idx, _, radius in sorted(rows)
+        },
+        "marker_vs_tcp_apple_mm": marker_mm,
+    }
+    return overrides, r_tree, report
+
+
+def logged_spur_roll_deg(
+    table: Any,
+    meta: dict[str, Any],
+    *,
+    frames: slice = slice(1, 6),
+) -> float:
+    """Signed roll (deg) about the built primary axis that takes the built spur direction
+    onto the logged T→spur-stem marker chord, averaged over the first real frames.
+
+    Frame 0 is skipped (injected rest hold). Only the chord's component perpendicular to
+    the primary counts: a lean along the primary cannot be removed by a roll.
+    """
+    blob = meta["fruiting_system_params"]
+    params = json.loads(blob) if isinstance(blob, str) else blob
+    axis = np.asarray(params["primary"]["direction"], dtype=np.float64)
+    axis = axis / float(np.linalg.norm(axis))
+    junction = np.asarray(table.column("woody_start__primary_spur").to_pylist(), dtype=np.float64)
+    spur_end = np.asarray(table.column("woody_start__spur_stem").to_pylist(), dtype=np.float64)
+    chord = (spur_end[frames] - junction[frames]).mean(axis=0)
+    built = np.asarray(params["spur"]["direction"], dtype=np.float64)
+    built_perp = built - axis * float(axis @ built)
+    chord_perp = chord - axis * float(axis @ chord)
+    return float(
+        np.degrees(
+            np.arctan2(float(axis @ np.cross(built_perp, chord_perp)), float(built_perp @ chord_perp))
+        )
+    )
+
+
+def retaut_converted_dataset(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    standoff_m: float | None = None,
+    overwrite: bool = False,
+    from_apple_from_tcp: bool = False,
+    roll_spur_to_logged: bool = False,
+    apple_from_logged: bool = False,
+) -> dict[str, Any]:
+    """Copy a taut-TCP dataset to ``dst`` with the tree apple radius re-solved against
+    the spur tip its build actually makes.
+
+    ``roll_spur_to_logged`` first re-clocks the built spur and stem rigidly about the
+    primary axis by the tree's median :func:`logged_spur_roll_deg` (the only rotation the
+    mount allows), so the radius then closes against the rolled tip.
+
+    ``apple_from_logged`` places each apple at its logged marker centre (mean of frames
+    1-5; frame 0 is the injected rest hold) instead of on the TCP axis, and closes the
+    radius per episode as ``|apple - built tip| - (L_stem + r_spur)`` so every stem
+    starts exactly taut (mass kept, density per episode).
+
+    ``from_apple_from_tcp`` also accepts ``--apple-from-tcp`` conversions (same frames
+    and rod geometry; median radius, 12.3 mm standoff, lengthened base) and turns them
+    into taut ones: translate-only grasp transport and the taut standoff. Their base
+    stays the lengthened one, so builds must pass ``--anchor-taut-junction``
+    (``base_requires_anchor`` in the report).
+
+    Per episode the tip is ``rest_junction_pos + L_spur * built spur direction`` (from
+    ``fruiting_system_params``) and the radius is :func:`taut_apple_radius_from_tcp`
+    with stem span ``L_stem + r_spur``; the tree takes the minimum (no direction slack).
+    The apple mass is kept (density back-solved), and ``initial_apple_pos`` /
+    ``weld_reference_pos`` move to ``tcp + (r + c) z_tool``. Only metadata changes.
+    For datasets converted before :func:`build_spur_tip` existed, whose raw parquets
+    are no longer at hand. Returns the report also written to the manifest.
+    """
+    import shutil
+
+    from apple_pick_sim.system_id.batched_trajectory_store import (
+        episode_metadata_to_schema_metadata,
+        schema_metadata_to_episode_metadata,
+    )
+    from apple_pick_sim.system_id.real_post_grasp_plan import (
+        apple_pose_at_tcp,
+        taut_apple_radius_from_tcp,
+    )
+    from apple_pick_sim.system_id.real_pre_grasp_params import _rotate_about_axis
+
+    src_dir, out = Path(src), Path(dst)
+    if out.exists():
+        if not overwrite and any(out.iterdir()):
+            raise FileExistsError(f"{out} exists; pass overwrite=True")
+        shutil.rmtree(out)
+    shutil.copytree(src_dir, out)
+    manifest_path = out / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    report = dict((manifest.get("collection") or {}).get("apple_from_tcp") or {})
+    if standoff_m is not None:
+        c = float(standoff_m)
+    elif from_apple_from_tcp:
+        c = float(TAUT_TCP_APPLE_STANDOFF_M)
+    else:
+        c = float(report.get("standoff_m", TAUT_TCP_APPLE_STANDOFF_M))
+    converted_from_tcp = False
+
+    def _params(meta: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        blob = meta["fruiting_system_params"]
+        return (json.loads(blob), True) if isinstance(blob, str) else (dict(blob), False)
+
+    episodes = []
+    radii: dict[int, float] = {}
+    masses = []
+    for path in sorted((out / "episodes").glob("*.parquet")):
+        table = pq.read_table(path)
+        meta = schema_metadata_to_episode_metadata(table.schema.metadata)
+        if meta.get("grasp_transport") != GRASP_TRANSPORT_TRANSLATE_ONLY:
+            if not from_apple_from_tcp:
+                raise ValueError(
+                    f"{path}: not a taut-TCP (translate-only) episode; pass "
+                    "from_apple_from_tcp=True for an --apple-from-tcp conversion"
+                )
+            meta["grasp_transport"] = GRASP_TRANSPORT_TRANSLATE_ONLY
+            converted_from_tcp = True
+        episodes.append((path, table, meta))
+    if not episodes:
+        raise ValueError(f"no episodes under {out / 'episodes'}")
+    if roll_spur_to_logged:
+        rolls = {
+            int(meta["direction_idx"]): logged_spur_roll_deg(table, meta)
+            for _path, table, meta in episodes
+        }
+        roll_deg = float(np.median(list(rolls.values())))
+        for _path, _table, meta in episodes:
+            params, as_str = _params(meta)
+            axis = np.asarray(params["primary"]["direction"], dtype=np.float64)
+            for part in ("spur", "stem"):
+                d = _rotate_about_axis(params[part]["direction"], axis, roll_deg)
+                params[part]["direction"] = [float(x) for x in d]
+            meta["fruiting_system_params"] = json.dumps(params) if as_str else params
+        report["spur_roll_about_primary_deg"] = roll_deg
+        report["spur_roll_by_direction_deg"] = {str(d): r for d, r in sorted(rolls.items())}
+    logged_apple: dict[int, np.ndarray] = {}
+    for _path, _table, meta in episodes:
+        params, _ = _params(meta)
+        spur_dir = np.asarray(params["spur"]["direction"], dtype=np.float64)
+        tip = np.asarray(meta["rest_junction_pos"], dtype=np.float64) + float(
+            params["spur"]["length"]
+        ) * spur_dir / float(np.linalg.norm(spur_dir))
+        span = float(params["stem"]["length"]) + float(params["spur"]["radius"])
+        if apple_from_logged:
+            centre = np.asarray(_table.column("apple_pos").to_pylist(), dtype=np.float64)[1:6]
+            logged_apple[int(meta["direction_idx"])] = centre.mean(axis=0)
+            radii[int(meta["direction_idx"])] = float(
+                np.linalg.norm(logged_apple[int(meta["direction_idx"])] - tip)
+            ) - span
+        else:
+            radii[int(meta["direction_idx"])] = taut_apple_radius_from_tcp(
+                meta["initial_tcp_pos"],
+                meta["initial_tcp_quat"],
+                tip,
+                stem_length_m=span,
+                standoff_m=c,
+            )
+        masses.append(
+            4.0 / 3.0 * math.pi * float(params["apple_radius"]) ** 3 * float(params["apple_density"])
+        )
+    if max(masses) - min(masses) > 1e-9 * max(masses):
+        raise ValueError(f"episodes disagree on apple mass: {masses}")
+    mass = float(masses[0])
+    if min(radii.values()) <= 0.0:
+        raise ValueError(f"non-positive closed apple radius: {radii}")
+    r_tree = float(np.median(list(radii.values())) if apple_from_logged else min(radii.values()))
+    density = mass / (4.0 / 3.0 * math.pi * r_tree**3)
+    for path, table, meta in episodes:
+        d_idx = int(meta["direction_idx"])
+        r_ep = radii[d_idx] if apple_from_logged else r_tree
+        params, as_str = _params(meta)
+        params["apple_radius"] = r_ep
+        params["apple_density"] = mass / (4.0 / 3.0 * math.pi * r_ep**3)
+        meta["fruiting_system_params"] = json.dumps(params) if as_str else params
+        if apple_from_logged:
+            pos = logged_apple[d_idx]
+        else:
+            pos, _quat = apple_pose_at_tcp(
+                meta["initial_tcp_pos"], meta["initial_tcp_quat"], r_tree, c
+            )
+        meta["apple_radius"] = r_ep
+        ft = np.asarray(table.column("ft_wrist").to_pylist(), dtype=np.float64)
+        meta["static_ft_wrist_z"] = float(ft[1:6, 2].mean())
+        meta["initial_apple_pos"] = [float(x) for x in pos]
+        meta["weld_reference_pos"] = [float(x) for x in pos]
+        pq.write_table(
+            table.replace_schema_metadata(episode_metadata_to_schema_metadata(meta)), path
+        )
+    report.update(
+        {
+            "standoff_m": c,
+            "radius_reduce": "per_episode" if apple_from_logged else "min",
+            "apple_source": "logged_marker" if apple_from_logged else "tcp_axis",
+            "spur_tip_source": "built_spur",
+            "retaut_from": str(src_dir),
+            "apple_radius_m": r_tree,
+            "apple_density_kg_m3": density,
+            "apple_mass_kg": mass,
+            "apple_radius_by_direction_mm": {
+                str(d): 1e3 * r for d, r in sorted(radii.items())
+            },
+            "base_requires_anchor": bool(converted_from_tcp),
+        }
+    )
+    collection = manifest.setdefault("collection", {})
+    collection["apple_from_tcp"] = report
+    collection["geometry_mode"] = "taut_tcp"
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    return report
+
+
+def _apply_tree_apple_radius(episodes: list[_ConvertedEpisode], radius_m: float) -> float:
+    """Set every episode's apple radius to ``radius_m`` keeping its mass; return density."""
+    from apple_pick_sim.fruiting_system.params import fruiting_params_from_dict
+
+    density = float("nan")
+    for ep in episodes:
+        blob = ep.episode_meta["fruiting_system_params"]
+        p = fruiting_params_from_dict(json.loads(blob) if isinstance(blob, str) else blob)
+        mass = float(p.apple_density) * (4.0 / 3.0) * math.pi * float(p.apple_radius) ** 3
+        density = mass / ((4.0 / 3.0) * math.pi * float(radius_m) ** 3)
+        p = dataclasses.replace(p, apple_radius=float(radius_m), apple_density=density)
+        ep.episode_meta = {
+            **ep.episode_meta,
+            "fruiting_system_params": json.dumps(fruiting_params_to_dict(p), sort_keys=True),
+            "params_fingerprint": params_fingerprint(p),
+            "apple_radius": float(radius_m),
+        }
+    return density
+
+
 def _canonicalize_tree_geometry(
     episodes: list[_ConvertedEpisode],
     *,
@@ -944,6 +1297,9 @@ def _build_real_episode(
     ft_lpf_order: int = DEFAULT_FT_LPF_ORDER,
     transport_torque_to_tcp: bool = False,
     inject_rest_hold: bool = True,
+    apple_pose_override: tuple[Any, Any] | None = None,
+    taut_tcp: bool = False,
+    base_lift_m: float = 0.0,
 ) -> _ConvertedEpisode:
     """Convert one real parquet into trajectory + metadata (no manifest write)."""
     from apple_pick_sim.system_id.batched_trajectory_store import BatchedEpisodeWriter
@@ -953,7 +1309,12 @@ def _build_real_episode(
     fixture = Path(fixture_path)
 
     episode_meta = build_episode_metadata_from_real(
-        path, fixture_path=fixture, weld_direction_sign=weld_direction_sign
+        path,
+        fixture_path=fixture,
+        weld_direction_sign=weld_direction_sign,
+        apple_pose_override=apple_pose_override,
+        taut_tcp=taut_tcp,
+        base_lift_m=base_lift_m,
     )
     episode_meta = {
         **episode_meta,
@@ -1258,6 +1619,7 @@ def _write_batched_manifest(
     topology_seed: int | None = None,
     sim_config: dict[str, Any] | None = None,
     n_holds: int | None = None,
+    extra_collection: dict[str, Any] | None = None,
 ) -> None:
     from apple_pick_sim.system_id.batched_trajectory_store import write_manifest
 
@@ -1314,6 +1676,8 @@ def _write_batched_manifest(
         collection["action_compatible_with_vic_twist"] = False
         collection["action_dim"] = int(ref.episode_meta.get("action_dim") or 19)
         collection["action_layout"] = "vic_pose_v1"
+    if extra_collection:
+        collection.update(extra_collection)
     write_manifest(
         out,
         command_argv=list(command_argv),
@@ -1388,14 +1752,46 @@ def export_real_tree_folder_to_batched_dataset(
     base_pos_tolerance_m: float = 5e-3,
     transport_torque_to_tcp: bool = False,
     inject_rest_hold: bool = True,
+    apple_from_tcp: bool = False,
+    apple_standoff_m: float | None = None,
+    taut_tcp: bool = False,
+    base_lift_m: float = 0.0,
 ) -> Path:
-    """Write a 1×N ``batched_sysid_v1`` dataset from one tree folder of parquets."""
+    """Write a 1×N ``batched_sysid_v1`` dataset from one tree folder of parquets.
+
+    ``apple_from_tcp`` trusts the logged robot TCP over the apple marker: each
+    direction's grasped apple sits at ``tcp + (r + c)·z_tool`` with ``c =
+    apple_standoff_m`` and one taut-closure radius ``r`` per tree (density keeps
+    the logged mass).
+
+    ``taut_tcp`` (implies ``apple_from_tcp``) is the taut-at-grasp preset: primary
+    on the mean during-run T junction (no sag lift), catalog spur tip, the minimum
+    per-direction radius (no direction slack), ``c`` defaulting to
+    :data:`TAUT_TCP_APPLE_STANDOFF_M`, and a translate-only grasp transport at build.
+    ``base_lift_m`` raises that base in +Z so a candidate whose sim plant sags by
+    about that much hangs the apple at the grasp with the stem carrying its weight.
+    """
+    if base_lift_m and not taut_tcp:
+        raise ValueError("base_lift_m requires taut_tcp")
     from apple_pick_sim.system_id.batched_trajectory_store import episode_filename
 
     src_dir = Path(input_dir)
     out = Path(output_dir)
     fixture = Path(fixture_path)
     discovered = _discover_tree_parquets(src_dir)
+    apple_overrides: dict[int, tuple[Any, Any]] = {}
+    apple_from_tcp_report: dict[str, Any] | None = None
+    tree_apple_radius_m: float | None = None
+    if apple_standoff_m is None:
+        apple_standoff_m = TAUT_TCP_APPLE_STANDOFF_M if taut_tcp else DEFAULT_APPLE_STANDOFF_M
+    if apple_from_tcp or taut_tcp:
+        apple_overrides, tree_apple_radius_m, apple_from_tcp_report = _tcp_derived_apple_poses(
+            discovered,
+            standoff_m=float(apple_standoff_m),
+            radius_reduce="min" if taut_tcp else "median",
+            catalog_spur_tip=taut_tcp,
+            fixture_path=fixture,
+        )
     converted: list[_ConvertedEpisode] = []
     for path, direction_idx in discovered:
         dm = _load_dataset_metadata(path)
@@ -1412,7 +1808,16 @@ def export_real_tree_folder_to_batched_dataset(
                 ft_lpf_order=ft_lpf_order,
                 transport_torque_to_tcp=transport_torque_to_tcp,
                 inject_rest_hold=inject_rest_hold,
+                apple_pose_override=apple_overrides.get(direction_idx),
+                taut_tcp=taut_tcp,
+                base_lift_m=base_lift_m,
             )
+        )
+    if apple_from_tcp_report is not None and taut_tcp:
+        apple_from_tcp_report["base_lift_m"] = float(base_lift_m)
+    if apple_from_tcp_report is not None and tree_apple_radius_m is not None:
+        apple_from_tcp_report["apple_density_kg_m3"] = _apply_tree_apple_radius(
+            converted, tree_apple_radius_m
         )
     _canonicalize_tree_geometry(converted, base_pos_tolerance_m=float(base_pos_tolerance_m))
     if out.exists() and any(out.iterdir()) and not overwrite:
@@ -1443,5 +1848,13 @@ def export_real_tree_folder_to_batched_dataset(
         topology_seed=topology_seed,
         sim_config=sim_config,
         n_holds=n_holds,
+        extra_collection=(
+            {
+                "apple_from_tcp": apple_from_tcp_report,
+                "geometry_mode": "taut_tcp" if taut_tcp else "apple_from_tcp",
+            }
+            if apple_from_tcp_report is not None
+            else None
+        ),
     )
     return out

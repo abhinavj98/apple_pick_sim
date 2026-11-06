@@ -223,6 +223,79 @@ def test_build_cma_replay_artifacts_passes_dynamic_apple(tmp_path, monkeypatch):
     assert captured["config"] is False
 
 
+def test_build_cma_replay_artifacts_tcp_prescribed_selects_tcp_pose_controller(
+    tmp_path, monkeypatch
+):
+    from apple_pick_gym.batched_envs import cma_wave_evaluation as wave_mod
+
+    captured: dict[str, str] = {}
+
+    def fake_make(**kwargs):
+        captured["build"] = kwargs["controller_mode"]
+        return object()
+
+    def fake_config(**kwargs):
+        captured["config"] = kwargs["controller_mode"]
+        return object()
+
+    monkeypatch.setattr(wave_mod, "make_real_replay_build_env_fn", fake_make)
+    monkeypatch.setattr(wave_mod, "real_replay_sim_config", fake_config)
+    ctx = build_cma_replay_context_from_cli(
+        mode="vic_pose",
+        ranges_path=tmp_path / "ranges.json",
+        topology_seed=0,
+        control_hz=30.0,
+        device="cpu",
+        settle_config={},
+        fruiting_base_pos=(0.0, 0.4, 0.75),
+        episode_meta={"action_layout": "vic_pose_v1", "action_dim": 19},
+        replay_mode="tcp_prescribed",
+    )
+    assert ctx.replay_mode == "tcp_prescribed"
+    wave_mod.build_cma_replay_artifacts(ctx, ranges={})
+    assert captured == {"build": "tcp_pose", "config": "tcp_pose"}
+
+
+def test_build_cma_replay_artifacts_sim_forwards_replay_mode(tmp_path, monkeypatch):
+    from apple_pick_gym.batched_envs import cma_wave_evaluation as wave_mod
+
+    captured: dict[str, str] = {}
+
+    def fake_make(**kwargs):
+        captured["replay_mode"] = kwargs["replay_mode"]
+        return object()
+
+    monkeypatch.setattr(wave_mod, "_make_build_env_fn", fake_make)
+    monkeypatch.setattr(wave_mod, "build_sim_config", lambda **_k: object())
+    ctx = build_cma_replay_context_from_cli(
+        mode="sim",
+        ranges_path=tmp_path / "ranges.json",
+        topology_seed=1,
+        control_hz=30.0,
+        device="cpu",
+        settle_config={},
+        replay_mode="tcp_prescribed",
+    )
+    wave_mod.build_cma_replay_artifacts(ctx, ranges={"primary": {}})
+    assert captured["replay_mode"] == "tcp_prescribed"
+
+
+def test_build_cma_replay_artifacts_rejects_unknown_replay_mode(tmp_path):
+    from apple_pick_gym.batched_envs import cma_wave_evaluation as wave_mod
+
+    ctx = build_cma_replay_context_from_cli(
+        mode="sim",
+        ranges_path=tmp_path / "ranges.json",
+        topology_seed=1,
+        control_hz=30.0,
+        device="cpu",
+        settle_config={},
+        replay_mode="kinematic",
+    )
+    with pytest.raises(ValueError, match="replay_mode"):
+        wave_mod.build_cma_replay_artifacts(ctx, ranges={"primary": {}})
+
+
 def test_spawn_invokes_worker_module(tmp_path):
     spec = _sample_spec(tmp_path)
     calls: list[list[str]] = []
@@ -251,6 +324,26 @@ def test_spawn_invokes_worker_module(tmp_path):
     assert argv[module_index + 1] == WORKER_MODULE
     assert Path(argv[module_index + 2]).suffix == ".pkl"
     assert Path(argv[module_index + 3]).suffix == ".pkl"
+
+
+def test_spawn_relays_worker_build_closure_lines(tmp_path, capsys):
+    spec = _sample_spec(tmp_path)
+
+    def fake_spawn(argv, **kwargs):
+        _write_result_pickle(argv, _success_batch())
+        out = (
+            "Module foo load on device 'cuda:0' took 1.0 ms\n"
+            "taut lift closure (force) lift mm / slope N/mm: [1.0 0.400 -2.00->+0.00]\n"
+            "taut-tcp T anchor shift mm: [+0.0 +0.0 +3.3]\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    spawn_isolated_cma_wave_evaluation(spec, output_dir=tmp_path, spawn_fn=fake_spawn)
+    printed = capsys.readouterr().out
+    # Build diagnostics reach the run log; worker module-load noise does not.
+    assert "taut lift closure (force)" in printed
+    assert "taut-tcp T anchor shift mm" in printed
+    assert "Module foo" not in printed
 
 
 def _success_batch() -> cmaes.YoungsModulusBatchEvaluation:
@@ -601,3 +694,66 @@ def test_isolated_generation_penalized_fitness_matches_inprocess():
     )
     assert fitness[0] > score.aggregate_sinkhorn
     assert metadata[0]["force_magnitude_penalty"] > 0.0
+
+
+@pytest.mark.parametrize("anchor", [True, False])
+def test_build_cma_replay_artifacts_forwards_anchor_taut_junction(tmp_path, monkeypatch, anchor):
+    from apple_pick_gym.batched_envs import cma_wave_evaluation as wave_mod
+
+    captured: dict = {}
+
+    def fake_make(**kwargs):
+        captured["anchor"] = kwargs["anchor_taut_junction"]
+        captured["z_only"] = kwargs["anchor_taut_z_only"]
+        captured["lift"] = kwargs["anchor_taut_lift_m"]
+        captured["lift_mode"] = kwargs["anchor_taut_lift_mode"]
+        return object()
+
+    monkeypatch.setattr(wave_mod, "make_real_replay_build_env_fn", fake_make)
+    monkeypatch.setattr(wave_mod, "real_replay_sim_config", lambda **_k: object())
+    ctx = build_cma_replay_context_from_cli(
+        mode="vic_pose",
+        ranges_path=tmp_path / "ranges.json",
+        topology_seed=0,
+        control_hz=30.0,
+        device="cpu",
+        settle_config={},
+        fruiting_base_pos=(0.0, 0.4, 0.75),
+        episode_meta={"action_layout": "vic_pose_v1", "action_dim": 19},
+        replay_mode="tcp_prescribed",
+        anchor_taut_junction=anchor,
+        anchor_taut_z_only=anchor,
+        anchor_taut_lift_m=0.006,
+        anchor_taut_lift_mode="weight",
+    )
+    assert ctx.anchor_taut_junction is anchor
+    assert ctx.anchor_taut_z_only is anchor
+    wave_mod.build_cma_replay_artifacts(ctx, ranges={})
+    assert captured["anchor"] is anchor
+    assert captured["z_only"] is anchor
+    assert captured["lift"] == pytest.approx(0.006)
+    assert captured["lift_mode"] == "weight"
+
+
+def test_replay_context_pickled_without_anchor_field_defaults_off():
+    """Wave specs pickled before the field existed must unpickle with the anchor off."""
+    import pickle
+
+    from apple_pick_gym.batched_envs.cma_wave_evaluation import CmaReplayContext
+
+    ctx = build_cma_replay_context_from_cli(
+        mode="sim", ranges_path="/tmp/r.json", topology_seed=0, control_hz=30.0,
+        device=None, settle_config={},
+    )
+    state = dict(ctx.__dict__)
+    state.pop("anchor_taut_junction")
+    state.pop("anchor_taut_z_only")
+    state.pop("anchor_taut_lift_m")
+    state.pop("anchor_taut_lift_mode")
+    old = object.__new__(CmaReplayContext)
+    old.__dict__.update(state)
+    restored = pickle.loads(pickle.dumps(old))
+    assert restored.anchor_taut_junction is False
+    assert getattr(restored, "anchor_taut_z_only", False) is False
+    assert getattr(restored, "anchor_taut_lift_m", 0.0) == 0.0
+    assert getattr(restored, "anchor_taut_lift_mode", None) is None

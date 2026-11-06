@@ -1,0 +1,177 @@
+{
+  "_comment": "RL harvest DR fixture generated from real sys-ID data (24 CMA runs over structures ['02', '03', '04', '06', '07', '08', '09', '10']). Materials: CMA final-mean mu +- 1.0 sigma (log10 for moduli and support kp/roll_kp, linear for zetas and primary density). Geometry: per-structure real params, mu +- 0.5 sigma (stem angles: uniform). Invariant quantities are pinned. robot_base_pos: [0.0, 0.0, 0.0]. [D17n wide support] support_dr.kp widened log-symmetrically about the same geometric centre from a 1.62x to a 5x range (106.0..529.9 N*m/rad); everything else unchanged. [D17p vv-wide bend] spur and stem flexural_modulus_pa log-uniform 1e5..1e11 Pa (100 kPa..100 GPa); support_dr.kp 100..10000 N/m (linear support-joint k_p, log-uniform, as support_dr always is); everything else = the D17o wide-support fixture. [wide_true] Geometry bounds (primary/spur/stem lengths and radii, spur/stem angles, apple radius) replaced by the 'true' fixture's real min..max; densities pinned to the 'true' fixture's means (spur/stem/apple over the 8 real structures, primary over the 24 CMA final means); other materials as vvwide_bend. [D17q spur cone] spur direction: up to 30 deg off straight down, any azimuth (elevation_delta -90..-60 and lateral 0..360 from the horizontal primary); the stem stays relative to the spur.",
+  "args": {
+    "spur_attach_fraction": 0.5,
+    "fruiting_base_pos": [
+      0.032469866352777446,
+      0.682611178256144,
+      0.5872301227038978
+    ],
+    "robot_base_pos": [
+      0.0,
+      0.2,
+      0.0
+    ]
+  },
+  "sim_build": {
+    "vic_gains": {
+      "linear_k": 100.0,
+      "linear_d": 20.0,
+      "angular_k": 10.0,
+      "angular_d": 3.0
+    },
+    "joint_damping_ratio": 0.3,
+    "joint_angular_kp_overrides": {
+      "support": 10000.0
+    },
+    "joint_linear_kp_overrides": {
+      "support": 10000.0
+    },
+    "joint_roll_kp_overrides": {
+      "support": 0.75
+    },
+    "support_dr": {
+      "kp": {
+        "min": 100.0,
+        "max": 10000.0
+      },
+      "roll_kp": {
+        "min": 0.4839491661247771,
+        "max": 1.0130909099379635
+      },
+      "zeta": {
+        "min": 0.251276711418729,
+        "max": 0.7818822221537912
+      }
+    }
+  },
+  "primary": {
+    "num_segments": {
+      "min": 4,
+      "max": 4
+    },
+    "length": {
+      "min": 0.827,
+      "max": 0.827
+    },
+    "radius": {
+      "min": 0.0125,
+      "max": 0.0125
+    },
+    "density": {
+      "min": 777.1362694287703,
+      "max": 777.1362694287703
+    },
+    "azimuth_deg": {
+      "min": 0.0,
+      "max": 0.0
+    },
+    "elevation_deg": {
+      "min": 0.0,
+      "max": 0.0
+    },
+    "youngs_modulus_pa": {
+      "min": 5000000000.3,
+      "max": 5000000000.8
+    },
+    "damping_ratio": {
+      "min": 0.3,
+      "max": 0.3
+    },
+    "flexural_modulus_pa": {
+      "min": 5000000000.3,
+      "max": 5000000000.8
+    }
+  },
+  "secondary": null,
+  "spur": {
+    "num_segments": {
+      "min": 6,
+      "max": 6
+    },
+    "length": {
+      "min": 0.08,
+      "max": 0.12
+    },
+    "radius": {
+      "min": 0.0025,
+      "max": 0.0059
+    },
+    "density": {
+      "min": 5544.6881583738605,
+      "max": 5544.6881583738605
+    },
+    "elevation_delta_deg": {
+      "min": -90.0,
+      "max": -60.0
+    },
+    "lateral_delta_deg": {
+      "min": 0.0,
+      "max": 360.0
+    },
+    "youngs_modulus_pa": {
+      "min": 49337474.00351147,
+      "max": 1068575198.2091422,
+      "scale": "log"
+    },
+    "damping_ratio": {
+      "min": 0.19607341279138502,
+      "max": 0.7229948787330086
+    },
+    "flexural_modulus_pa": {
+      "min": 100000.0,
+      "max": 100000000000.0,
+      "scale": "log"
+    }
+  },
+  "stem": {
+    "num_segments": {
+      "min": 6,
+      "max": 6
+    },
+    "length": {
+      "min": 0.013,
+      "max": 0.015
+    },
+    "radius": {
+      "min": 0.0009,
+      "max": 0.0009
+    },
+    "density": {
+      "min": 1000.0,
+      "max": 1000.0
+    },
+    "elevation_delta_deg": {
+      "min": 0.0,
+      "max": 59.999999999999986
+    },
+    "lateral_delta_deg": {
+      "min": 0.0,
+      "max": 90.0
+    },
+    "youngs_modulus_pa": {
+      "min": 23337208.285533074,
+      "max": 5704421583.093971,
+      "scale": "log"
+    },
+    "damping_ratio": {
+      "min": 0.2522675506487783,
+      "max": 0.7684148441129943
+    },
+    "flexural_modulus_pa": {
+      "min": 100000.0,
+      "max": 100000000000.0,
+      "scale": "log"
+    }
+  },
+  "apple": {
+    "radius": {
+      "min": 0.026071968828687793,
+      "max": 0.03564785306384505
+    },
+    "density": {
+      "min": 1928.1559046189109,
+      "max": 1928.1559046189109
+    }
+  }
+}

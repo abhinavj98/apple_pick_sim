@@ -182,6 +182,23 @@ def build_batched_heterogeneous_scene(
     support_roll_kp_per_env = config.fruiting_system.support_roll_kp_per_env
     support_zeta_per_env = config.fruiting_system.support_zeta_per_env
 
+    def _apply_overrides(target: Any) -> tuple[
+        dict[str, float], dict[str, float], dict[str, float], dict[str, float]
+    ]:
+        return _apply_joint_penalty_overrides(
+            target,
+            angular_kd_overrides=angular_kd_overrides,
+            linear_kd_overrides=linear_kd_overrides,
+            angular_kp_overrides=angular_kp_overrides,
+            linear_kp_overrides=linear_kp_overrides,
+            roll_kp_overrides=roll_kp_overrides,
+            joint_damping_ratio=joint_damping_ratio,
+            per_env_params=params,
+            support_kp_per_env=support_kp_per_env,
+            support_roll_kp_per_env=support_roll_kp_per_env,
+            support_zeta_per_env=support_zeta_per_env,
+        )
+
     if fix_to_apple and not vbd_only:
         gripper_weld = weld_grippers[0]
         if settled_checkpoint is not None:
@@ -199,6 +216,9 @@ def build_batched_heterogeneous_scene(
             settled.cable.state_0.body_q.assign(settled_checkpoint.body_q)
             settled.cable.state_1.body_q.assign(settled_checkpoint.body_q)
             pre_weld_tree_obs = _capture_pre_weld_tree_obs(settled)
+            # [D17] world-frame weld directions: reference the settled apple pose of each world
+            weld_grippers = _weld_grippers_from_settled_apple(weld_grippers, settled)
+            gripper_weld = weld_grippers[0]
             weld_kw = _builder_kwargs(
                 config,
                 gripper=gripper_weld,
@@ -220,6 +240,10 @@ def build_batched_heterogeneous_scene(
             )
             ik_raw = getattr(scene, "settle_ik_envelope_results", None)
             ik_results = list(ik_raw) if ik_raw else None
+            # The welded scene is a fresh build with fixture-default joint penalties;
+            # apply the per-env overrides (support DR kp/roll_kp/zeta, kd/zeta) before
+            # its post-grasp settle, or that settle runs on the wrong plant.
+            _apply_overrides(scene)
             post_stab, post_ke = _apply_post_grasp_settle(scene)
             if collect_diag:
                 stability_reports = list(post_stab)
@@ -260,6 +284,9 @@ def build_batched_heterogeneous_scene(
             )
             settled_body_q = capture_body_q_numpy(settled.cable.state_0.body_q)
             pre_weld_tree_obs = _capture_pre_weld_tree_obs(settled)
+            # [D17] world-frame weld directions: reference the settled apple pose of each world
+            weld_grippers = _weld_grippers_from_settled_apple(weld_grippers, settled)
+            gripper_weld = weld_grippers[0]
             weld_kw = _builder_kwargs(
                 config,
                 gripper=gripper_weld,
@@ -281,6 +308,10 @@ def build_batched_heterogeneous_scene(
             )
             ik_raw = getattr(scene, "settle_ik_envelope_results", None)
             ik_results = list(ik_raw) if ik_raw else None
+            # The welded scene is a fresh build with fixture-default joint penalties;
+            # apply the per-env overrides (support DR kp/roll_kp/zeta, kd/zeta) before
+            # its post-grasp settle, or that settle runs on the wrong plant.
+            _apply_overrides(scene)
             post_stab, post_ke = _apply_post_grasp_settle(scene)
             if collect_diag and post_stab:
                 # Prefer post-grasp residual motion when that phase ran.
@@ -327,19 +358,7 @@ def build_batched_heterogeneous_scene(
         applied_linear_kd,
         applied_angular_kp,
         applied_linear_kp,
-    ) = _apply_joint_penalty_overrides(
-        scene,
-        angular_kd_overrides=angular_kd_overrides,
-        linear_kd_overrides=linear_kd_overrides,
-        angular_kp_overrides=angular_kp_overrides,
-        linear_kp_overrides=linear_kp_overrides,
-        roll_kp_overrides=roll_kp_overrides,
-        joint_damping_ratio=joint_damping_ratio,
-        per_env_params=params,
-        support_kp_per_env=support_kp_per_env,
-        support_roll_kp_per_env=support_roll_kp_per_env,
-        support_zeta_per_env=support_zeta_per_env,
-    )
+    ) = _apply_overrides(scene)
 
     if not collect_diag:
         return BatchedHeterogeneousBuildResult(
@@ -946,6 +965,52 @@ def _apply_joint_penalty_overrides(
         support_zeta_per_env=support_zeta_per_env,
     )
     return applied_angular_kd, applied_linear_kd, applied_angular_kp, applied_linear_kp
+
+
+def _weld_grippers_from_settled_apple(
+    weld_grippers: Sequence[GripperProxyConfig], settled: Any
+) -> tuple[GripperProxyConfig, ...]:
+    """[D17] Set ``weld_reference_pos`` / ``_quat`` from each world's settled apple pose.
+
+    Only for grippers with ``weld_direction_frame == "world"`` and an explicit ``weld_direction``
+    that carry no reference yet. Without it the build applies the world-frame direction in the apple
+    body frame, which the settled apple has rotated (``R_apple * weld`` is what gets realized).
+    Positions are in each world's own (template) frame: the replication offset is removed.
+    """
+    grippers = tuple(weld_grippers)
+    need = [
+        g.weld_direction_frame == "world"
+        and g.weld_direction is not None
+        and g.weld_reference_quat is None
+        and g.weld_proxy_offset_in_apple_frame is None  # already resolved (pinned by the world set)
+        for g in grippers
+    ]
+    if not any(need):
+        return grippers
+    apple = settled.cable.apple_body
+    if apple is None:
+        raise ValueError("weld_direction_frame='world' needs an apple body in the settled scene")
+    bq = capture_body_q_numpy(settled.cable.state_0.body_q).reshape(-1, 7)
+    layout = getattr(settled, "layout", None)
+    out = []
+    for w, (g, n) in enumerate(zip(grippers, need)):
+        if not n:
+            out.append(g)
+            continue
+        if layout is not None and len(grippers) > 1:
+            q7 = bq[layout.body_index(w, int(layout.template_apple_body))]
+            origin = np.asarray(layout.world_origin(w), dtype=np.float64)
+        else:
+            q7 = bq[int(apple)]
+            origin = np.zeros(3)
+        out.append(
+            dataclasses.replace(
+                g,
+                weld_reference_pos=tuple(float(v) for v in (q7[:3] - origin)),
+                weld_reference_quat=tuple(float(v) for v in q7[3:7]),
+            )
+        )
+    return tuple(out)
 
 
 def _rebootstrap_fr3_after_post_grasp_settle(

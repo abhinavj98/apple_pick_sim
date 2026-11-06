@@ -41,7 +41,11 @@ class BatchedHeterogeneousCoupledSim:
         use_settle_cache: bool = False,
         force_settle: bool = False,
         settle_cache_dir: Path | str | None = None,
+        seed_body_q: Any | None = None,
     ) -> None:
+        """``seed_body_q``: an already-settled cable ``body_q`` (e.g. from an episode snapshot of these
+        same worlds) that seeds the welded build in place of the gravity settle. Not a cache entry: it is
+        neither validated against nor written to the settle cache."""
         config.validate()
         self._config = config
         self._per_env_params = tuple(per_env_params)
@@ -77,6 +81,17 @@ class BatchedHeterogeneousCoupledSim:
                 per_env_params=self._per_env_params,
             )
             build_viewer = None
+
+        if seed_body_q is not None:
+            if loaded_checkpoint is not None:
+                raise ValueError("seed_body_q and use_settle_cache are mutually exclusive")
+            import numpy as np
+
+            loaded_checkpoint = SettledCheckpoint(
+                body_q=np.asarray(seed_body_q, dtype=np.float32).reshape(-1, 7), metadata={}
+            )
+            cache_path = None
+            self._settle_cache_path = None
 
         self._settled_checkpoint = loaded_checkpoint
         build_result = build_batched_heterogeneous_scene(
@@ -263,6 +278,7 @@ class BatchedHeterogeneousCoupledSim:
         self._scene.vic_jt_torque_slew_nm_s = float(
             self._config.controller.joint_torque_slew_nm_s
         )
+        self._scene.vic_gain_frame = str(self._config.controller.vic_gain_frame)  # [D17]
         self._scene.vic_joint_torques_configured = True
         vic.sync_target_from_state(self._scene.robot_state_0)
         vic.stage_targets_to_scene(self._scene)
@@ -421,6 +437,31 @@ class BatchedHeterogeneousCoupledSim:
         """Capture post-weld episode baseline for cheap ``restore_episode_snapshot()``."""
         self._episode_snapshot = EpisodeStateSnapshot.capture(self)
         return self._episode_snapshot
+
+    def save_episode_snapshot(self, path: Any, *, metadata: dict[str, Any]) -> None:
+        """Write the captured episode baseline to ``path`` (npz) for reuse in a new process."""
+        from apple_pick_sim.coupled_fruiting.episode_state_snapshot import save_snapshot_npz
+
+        if self._episode_snapshot is None:
+            raise RuntimeError("no episode snapshot; call capture_episode_snapshot() first")
+        save_snapshot_npz(self._episode_snapshot, path, metadata=metadata)
+
+    def load_episode_snapshot(self, path: Any) -> dict[str, Any]:
+        """Restore a saved baseline into this (same-worlds) build and make it the reset state.
+
+        Returns the snapshot's metadata. Shapes must match this build exactly.
+        """
+        from apple_pick_sim.coupled_fruiting.episode_state_snapshot import (
+            assign_snapshot_arrays,
+            load_snapshot_npz,
+        )
+
+        arrays, metadata = load_snapshot_npz(path)
+        snap = EpisodeStateSnapshot.capture(self)
+        assign_snapshot_arrays(snap, arrays)
+        snap.restore(self)
+        self._episode_snapshot = snap
+        return metadata
 
     def restore_episode_snapshot(self) -> None:
         """Restore physics to the last captured episode baseline."""

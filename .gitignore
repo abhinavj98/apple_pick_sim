@@ -67,3 +67,7 @@ wandb/
 
 # RL training outputs (apple_pick_gym/rl)
 runs/
+
+# Generated harvest world-set snapshots (hundreds of MB; rebuild with the world-set
+# builder). Shards committed before this rule stay tracked.
+apple_pick_gym/world_sets/snapshots/

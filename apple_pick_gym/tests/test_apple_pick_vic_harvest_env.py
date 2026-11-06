@@ -60,6 +60,36 @@ class TestApplePickVicHarvestEnv:
         finally:
             env.close()
 
+    def test_material_ellipsoid_fixture_sets_plant_materials_and_support_dr(self):
+        """A fixture with sim_build.material_ellipsoid drives spur / stem moduli + zeta (per-env
+        params) and support kp / roll_kp / zeta (baked into the build) from one joint draw.
+        Subprocess: one build per OS process."""
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        fixture = (
+            Path(__file__).resolve().parents[2]
+            / "apple_pick_sim" / "fixtures" / "fruiting_system_ranges_rl_harvest_true_f1_ellipsoid.json"
+        )
+        code = f"""
+import numpy as np
+from apple_pick_gym.batched_envs.apple_pick_vic_harvest_env import ApplePickVicHarvestEnv
+env = ApplePickVicHarvestEnv(num_envs=4, device="cpu", ranges_path={str(fixture)!r}, dr_seed=3)
+s = env._last_support_dr_sample
+fs = env._sim.config.fruiting_system
+assert fs.support_kp_per_env == tuple(float(x) for x in s.kp)
+assert fs.support_zeta_per_env == tuple(float(x) for x in s.zeta)
+P = env._sim.per_env_params
+assert len({{p.spur.flexural_modulus_pa for p in P}}) == 4
+assert len({{p.stem.youngs_modulus_pa for p in P}}) == 4
+assert all(0.0 <= p.spur.damping_ratio <= 1.0 for p in P)
+env.close()
+print("ELLIPSOID_ENV_OK")
+"""
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=900)
+        assert "ELLIPSOID_ENV_OK" in res.stdout, res.stderr[-2000:]
+
     def test_world_specs_round_trip_rebuilds_identical_worlds(self, tmp_path):
         """export_world_specs -> world_specs_to_env_kwargs rebuilds the same plant, grasp,
         support-joint DR and build-time arm DR (what a screened world set relies on).

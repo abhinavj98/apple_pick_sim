@@ -1,0 +1,337 @@
+{
+  "_comment": "RL harvest DR fixture from the frame-1 sys-ID refit (9 CMA runs, 1 seed x structures ['02'..'10'], seed 56, 15 gens x 20, trained on directions 1,2,4-7, held out 0 and 3; datasets rebuilt with apple radius 40 mm at TCP+42 mm, spur roll at logged median, spur length closed taut, injected rest frame dropped so episodes start at the loaded grasp). Materials: CMA final-mean mu +- 1.96 sigma (log10 and log-uniform sampling for spur/stem moduli and support kp/roll_kp; linear for zetas and primary density). Geometry: per-structure real params, real min..max, linear (stem angles: uniform). All ranges clipped to the CMA search bounds (min and max): support roll_kp [0.272, 3.03] -> [0.5, 2.0], E_flex_stem max 2.34e10 -> 1e10, spur zeta max 1.165 -> 1.0 (primary density band [331, 1757] vs [400, 1600] is moot, density is pinned). s08's final mean is a poor point (train fitness 1505 vs 213 best sample, unstable on d6) but kept: dropping it barely changes the bands. Force accuracy of the fit (zero-lag 3D force, 8 directions): train RMSE 2.67 +- 1.54 N, held-out 1.74 +- 0.58 N (r2 0.59 +- 0.16), unfitted baseline 12.3 / 8.5 N. robot_base_pos: [0.0, 0.2, 0.0]. Densities pinned to their means (spur/stem/apple over the 9 real structures, primary over the 9 CMA final means): the real spur/apple densities are back-solved from weighed masses and nominal dimensions, so their spread is not variation worth sampling. [D17q spur cone] spur direction: up to 30 deg off straight down, any azimuth (elevation_delta -90..-60 and lateral 0..360 from the horizontal primary); the stem stays relative to the spur. [material ellipsoid] sim_build.material_ellipsoid draws the nine sys-ID material knobs jointly, uniform in the pooled ellipsoid (R = 4.113) clipped to the CMA search box; it overrides the per-knob spur / stem moduli and zeta ranges and sim_build.support_dr. Pooled from 27 CMA fits under tcpapple_f1_forcedir (mu = mean of final means, Sigma = mean CMA covariance + covariance of the final means); sampled region covers 7.7% of the search box.",
+  "args": {
+    "spur_attach_fraction": 0.5,
+    "fruiting_base_pos": [
+      0.0333818877811209,
+      0.6866715089531814,
+      0.5711546834291206
+    ],
+    "robot_base_pos": [
+      0.0,
+      0.2,
+      0.0
+    ]
+  },
+  "sim_build": {
+    "vic_gains": {
+      "linear_k": 100.0,
+      "linear_d": 20.0,
+      "angular_k": 10.0,
+      "angular_d": 3.0
+    },
+    "joint_damping_ratio": 0.3,
+    "joint_angular_kp_overrides": {
+      "support": 10000.0
+    },
+    "joint_linear_kp_overrides": {
+      "support": 10000.0
+    },
+    "joint_roll_kp_overrides": {
+      "support": 0.75
+    },
+    "support_dr": {
+      "kp": {
+        "min": 189.71687583670368,
+        "max": 794.570781061139
+      },
+      "roll_kp": {
+        "min": 0.5,
+        "max": 2.0
+      },
+      "zeta": {
+        "min": 0.07542515350760648,
+        "max": 0.7034933900764061
+      }
+    },
+    "material_ellipsoid": {
+      "knobs": [
+        "kp",
+        "spur_e_flex",
+        "stem_e_flex",
+        "spur_e_axial",
+        "stem_e_axial",
+        "roll_kp",
+        "spur_zeta",
+        "stem_zeta",
+        "joint_zeta"
+      ],
+      "scale": [
+        "log",
+        "log",
+        "log",
+        "log",
+        "log",
+        "log",
+        "lin",
+        "lin",
+        "lin"
+      ],
+      "mean": [
+        2.5693112705344325,
+        7.384042456717253,
+        9.490582535224732,
+        8.527101224774718,
+        8.464306186993687,
+        -0.04637592289544631,
+        0.4921781134297656,
+        0.4566550923872628,
+        0.4462557493668297
+      ],
+      "covariance": [
+        [
+          0.08829770340983213,
+          -0.016889969861896573,
+          -0.005736210303659864,
+          -0.0056762185525261345,
+          -0.03497147771689623,
+          -0.002910196268557905,
+          0.002570629069633283,
+          0.0019566740021044115,
+          -0.0037636241061315915
+        ],
+        [
+          -0.016889969861896573,
+          0.4904334554328421,
+          0.13311948150025785,
+          -0.0298488948649207,
+          0.06945992677390982,
+          0.03292773997495096,
+          -0.0029374366254983145,
+          0.04754618100847016,
+          -0.017187578751203938
+        ],
+        [
+          -0.005736210303659864,
+          0.13311948150025785,
+          0.4811753617787269,
+          -0.2209674837380242,
+          0.09839584479756795,
+          0.020001252799641746,
+          0.0017450429779445904,
+          0.018237475238148365,
+          0.01628833799649772
+        ],
+        [
+          -0.0056762185525261345,
+          -0.0298488948649207,
+          -0.2209674837380242,
+          0.44236295151076066,
+          -0.020333788393723497,
+          -0.011886125064468067,
+          -0.006652303792579777,
+          -0.010235747518693014,
+          -0.02585483482243011
+        ],
+        [
+          -0.03497147771689623,
+          0.06945992677390982,
+          0.09839584479756795,
+          -0.020333788393723497,
+          0.5049591486530113,
+          0.004074507784494737,
+          0.017249572639057437,
+          -0.007776235957122912,
+          -0.018054961877990425
+        ],
+        [
+          -0.002910196268557905,
+          0.03292773997495096,
+          0.020001252799641746,
+          -0.011886125064468067,
+          0.004074507784494737,
+          0.18123435948521283,
+          0.0026794803062221216,
+          -0.006520273791571617,
+          0.0011939185251743885
+        ],
+        [
+          0.002570629069633283,
+          -0.0029374366254983145,
+          0.0017450429779445904,
+          -0.006652303792579777,
+          0.017249572639057437,
+          0.0026794803062221216,
+          0.05872399633262972,
+          0.005833188864264917,
+          -0.0005824608850382534
+        ],
+        [
+          0.0019566740021044115,
+          0.04754618100847016,
+          0.018237475238148365,
+          -0.010235747518693014,
+          -0.007776235957122912,
+          -0.006520273791571617,
+          0.005833188864264917,
+          0.06054970362195536,
+          -0.0014994511432587366
+        ],
+        [
+          -0.0037636241061315915,
+          -0.017187578751203938,
+          0.01628833799649772,
+          -0.02585483482243011,
+          -0.018054961877990425,
+          0.0011939185251743885,
+          -0.0005824608850382534,
+          -0.0014994511432587366,
+          0.062074162572293465
+        ]
+      ],
+      "radius": 4.1132684819520895,
+      "lower": [
+        2.4771212547196626,
+        5.0,
+        5.0,
+        5.0,
+        5.0,
+        -0.3010299956639812,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "upper": [
+        3.6020599913279625,
+        10.0,
+        10.0,
+        10.0,
+        10.0,
+        0.3010299956639812,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "provenance": "Pooled from 27 CMA fits under tcpapple_f1_forcedir (mu = mean of final means, Sigma = mean CMA covariance + covariance of the final means); sampled region covers 7.7% of the search box."
+    }
+  },
+  "primary": {
+    "num_segments": {
+      "min": 4,
+      "max": 4
+    },
+    "length": {
+      "min": 0.827,
+      "max": 0.827
+    },
+    "radius": {
+      "min": 0.0125,
+      "max": 0.0125
+    },
+    "density": {
+      "min": 1043.6785639768057,
+      "max": 1043.6785639768057
+    },
+    "azimuth_deg": {
+      "min": 0.0,
+      "max": 0.0
+    },
+    "elevation_deg": {
+      "min": 0.0,
+      "max": 0.0
+    },
+    "youngs_modulus_pa": {
+      "min": 5000000000.3,
+      "max": 5000000000.8
+    },
+    "damping_ratio": {
+      "min": 0.3,
+      "max": 0.3
+    },
+    "flexural_modulus_pa": {
+      "min": 5000000000.3,
+      "max": 5000000000.8
+    }
+  },
+  "secondary": null,
+  "spur": {
+    "num_segments": {
+      "min": 6,
+      "max": 6
+    },
+    "length": {
+      "min": 0.06504834475040921,
+      "max": 0.11703710756788205
+    },
+    "radius": {
+      "min": 0.0025,
+      "max": 0.0059
+    },
+    "density": {
+      "min": 6154.694220892106,
+      "max": 6154.694220892106
+    },
+    "elevation_delta_deg": {
+      "min": -90.0,
+      "max": -60.0
+    },
+    "lateral_delta_deg": {
+      "min": 0.0,
+      "max": 360.0
+    },
+    "youngs_modulus_pa": {
+      "min": 40049589.076700605,
+      "max": 3589110469.2279477,
+      "scale": "log"
+    },
+    "damping_ratio": {
+      "min": 0.07523220514444662,
+      "max": 1.0
+    },
+    "flexural_modulus_pa": {
+      "min": 2332631.6113931187,
+      "max": 265265916.46752262,
+      "scale": "log"
+    }
+  },
+  "stem": {
+    "num_segments": {
+      "min": 6,
+      "max": 6
+    },
+    "length": {
+      "min": 0.013,
+      "max": 0.015
+    },
+    "radius": {
+      "min": 0.0005,
+      "max": 0.0005
+    },
+    "density": {
+      "min": 1000.0,
+      "max": 1000.0
+    },
+    "elevation_delta_deg": {
+      "min": 12.173164641521936,
+      "max": 60.44126977980582
+    },
+    "lateral_delta_deg": {
+      "min": 0.0,
+      "max": 86.13999914192703
+    },
+    "youngs_modulus_pa": {
+      "min": 25618057.954679415,
+      "max": 2033392082.8441103,
+      "scale": "log"
+    },
+    "damping_ratio": {
+      "min": 0.0562930826182409,
+      "max": 0.6300637496108619
+    },
+    "flexural_modulus_pa": {
+      "min": 1002409874.1467077,
+      "max": 10000000000.0,
+      "scale": "log"
+    }
+  },
+  "apple": {
+    "radius": {
+      "min": 0.04,
+      "max": 0.04
+    },
+    "density": {
+      "min": 936.688888888889,
+      "max": 936.688888888889
+    }
+  }
+}

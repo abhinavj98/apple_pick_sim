@@ -137,3 +137,26 @@ def test_d17q_eval_writes_per_env_records_and_success_only_peaks(tmp_path):
     assert m["n_success"] == int(won.sum()) > 0
     wrist = np.concatenate([rec[f"ep{e}/peak_wrist_force_n"] for e in (0, 1)])[won]
     assert m["peak_wrist_force_n_success_mean"] == pytest.approx(float(wrist.mean()), rel=1e-5)
+
+
+def test_eval_trace_records_per_step_series(tmp_path):
+    import numpy as np
+
+    from apple_pick_gym.rl.baselines import BASELINES
+    from apple_pick_gym.tests.test_rl_surrogate_bend_pull import _env
+
+    w = HarvestSkrlWrapper(_env(steps=80))
+    trace: dict = {}
+    out = ev.evaluate(w, BASELINES["scripted_bend_pull"](), episodes=1, trace=trace)
+    t = len(trace["stem_tension"])
+    assert 1 <= t <= 80
+    z = {k: np.stack(v) for k, v in trace.items()}
+    n = z["stem_tension"].shape[1]
+    for k in ("detach_index", "detach_force", "theta_b_deg", "frozen", "success_this_step", "tcp_advance_m"):
+        assert z[k].shape == (t, n), k
+    assert z["target_junction_wrench"].shape == (t, n, 6) and z["ft_wrist"].shape == (t, n, 6)
+    # a pulling policy loads the stem, and at least the winners crossed detach_index >= 1 at some step
+    assert np.nanmax(z["stem_tension"]) > 0
+    assert (z["success_this_step"].any(axis=0).mean()) >= out["success_rate"] - 1e-6
+    # evaluate without a trace leaves nothing behind
+    assert "stem_tension" not in ev.evaluate(HarvestSkrlWrapper(_env(steps=20)), BASELINES["scripted_bend_pull"](), episodes=1)

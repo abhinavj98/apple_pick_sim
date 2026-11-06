@@ -605,10 +605,27 @@ _SIM_BUILD_ALLOWED_KEYS = frozenset(
         "joint_linear_kp_overrides",
         "joint_roll_kp_overrides",
         "support_dr",
+        "material_ellipsoid",
     }
 )
 _VIC_GAIN_KEYS = ("linear_k", "linear_d", "angular_k", "angular_d")
 _SUPPORT_DR_KEYS = ("kp", "roll_kp", "zeta")
+
+# Order of the 9 sampled sys-ID material knobs (the CMA ``e_pa`` order without the trailing primary density).
+MATERIAL_ELLIPSOID_KNOBS = (
+    "kp",
+    "spur_e_flex",
+    "stem_e_flex",
+    "spur_e_axial",
+    "stem_e_axial",
+    "roll_kp",
+    "spur_zeta",
+    "stem_zeta",
+    "joint_zeta",
+)
+_MATERIAL_ELLIPSOID_KEYS = frozenset(
+    {"knobs", "scale", "mean", "covariance", "radius", "lower", "upper", "ellipsoid_knobs", "provenance", "fixed"}
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -648,6 +665,29 @@ class SupportJointDRRanges:
 
 
 @dataclasses.dataclass(frozen=True)
+class MaterialEllipsoid:
+    """Joint material DR region from ``sim_build.material_ellipsoid``.
+
+    Uniform over ``{x : (x - mean)^T covariance^-1 (x - mean) <= radius^2}`` intersected with the box
+    ``[lower, upper]``, in sampling coordinates (``log10`` for ``scale == "log"`` knobs, linear
+    otherwise). Knobs not listed in ``ellipsoid_knobs`` are drawn uniformly over their box instead.
+    Sampling lives in :mod:`apple_pick_gym.batched_envs.material_ellipsoid_dr`.
+    """
+
+    knobs: tuple[str, ...]
+    scale: tuple[str, ...]
+    mean: tuple[float, ...]
+    covariance: tuple[tuple[float, ...], ...]
+    radius: float
+    lower: tuple[float, ...]
+    upper: tuple[float, ...]
+    ellipsoid_knobs: tuple[int, ...]
+    # (knob index, value in sampling coordinates) pairs held constant; the others are drawn from the
+    # ellipsoid slice at those values (a smaller ellipsoid), see ``sample_material_ellipsoid``.
+    fixed: tuple[tuple[int, float], ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
 class SimBuildConfig:
     """Optional sim-build knobs from a ranges JSON ``sim_build`` block."""
 
@@ -659,6 +699,7 @@ class SimBuildConfig:
     joint_roll_kp_overrides: dict[str, float] = dataclasses.field(default_factory=dict)
     joint_damping_ratio: float | None = None
     support_dr: SupportJointDRRanges | None = None
+    material_ellipsoid: MaterialEllipsoid | None = None
 
 
 def _coerce_xyz_triplet(raw: object, *, field: str) -> tuple[float, float, float]:
@@ -752,6 +793,99 @@ def _coerce_support_dr(raw: object) -> SupportJointDRRanges:
     )
 
 
+def _coerce_material_ellipsoid(raw: object) -> MaterialEllipsoid:
+    if not isinstance(raw, dict):
+        raise ValueError("sim_build.material_ellipsoid must be a JSON object")
+    unknown = sorted(set(raw) - _MATERIAL_ELLIPSOID_KEYS)
+    if unknown:
+        raise ValueError(f"sim_build.material_ellipsoid has unknown keys: {unknown}")
+    required = _MATERIAL_ELLIPSOID_KEYS - {"ellipsoid_knobs", "provenance", "fixed"}
+    missing = sorted(required - set(raw))
+    if missing:
+        raise ValueError(f"sim_build.material_ellipsoid missing required keys: {missing}")
+    n = len(MATERIAL_ELLIPSOID_KNOBS)
+    if tuple(raw["knobs"]) != MATERIAL_ELLIPSOID_KNOBS:
+        raise ValueError(
+            f"sim_build.material_ellipsoid.knobs must be {list(MATERIAL_ELLIPSOID_KNOBS)}, got {raw['knobs']!r}"
+        )
+
+    def _vec(key: str) -> np.ndarray:
+        try:
+            v = np.asarray(raw[key], dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"sim_build.material_ellipsoid.{key} must be numeric") from exc
+        if v.shape != (n,) or not np.all(np.isfinite(v)):
+            raise ValueError(f"sim_build.material_ellipsoid.{key} must be {n} finite numbers")
+        return v
+
+    scale = tuple(raw["scale"])
+    if len(scale) != n or any(s not in ("log", "lin") for s in scale):
+        raise ValueError(f"sim_build.material_ellipsoid.scale must be {n} entries of 'log' or 'lin'")
+    mean, lower, upper = _vec("mean"), _vec("lower"), _vec("upper")
+    if not np.all(lower < upper):
+        raise ValueError("sim_build.material_ellipsoid.lower must be < upper for every knob")
+    if not (np.all(mean >= lower) and np.all(mean <= upper)):
+        raise ValueError("sim_build.material_ellipsoid.mean must lie inside [lower, upper]")
+    cov = np.asarray(raw["covariance"], dtype=float)
+    if cov.shape != (n, n) or not np.all(np.isfinite(cov)) or not np.allclose(cov, cov.T, rtol=1e-6, atol=1e-12):
+        raise ValueError(f"sim_build.material_ellipsoid.covariance must be a symmetric {n}x{n} matrix")
+    if np.linalg.eigvalsh(cov).min() <= 0.0:
+        raise ValueError("sim_build.material_ellipsoid.covariance must be positive definite")
+    radius = float(raw["radius"])
+    if not math.isfinite(radius) or radius <= 0.0:
+        raise ValueError(f"sim_build.material_ellipsoid.radius must be a positive finite float, got {raw['radius']!r}")
+    idx = tuple(int(i) for i in raw.get("ellipsoid_knobs", range(n)))
+    if len(idx) == 0 or len(set(idx)) != len(idx) or any(i < 0 or i >= n for i in idx):
+        raise ValueError(f"sim_build.material_ellipsoid.ellipsoid_knobs must be distinct indices in [0, {n})")
+    fixed = _coerce_fixed_knobs(raw.get("fixed", {}), scale, mean, cov, lower, upper, idx, radius)
+    return MaterialEllipsoid(
+        knobs=MATERIAL_ELLIPSOID_KNOBS,
+        scale=scale,
+        mean=tuple(float(x) for x in mean),
+        covariance=tuple(tuple(float(x) for x in row) for row in cov),
+        radius=radius,
+        lower=tuple(float(x) for x in lower),
+        upper=tuple(float(x) for x in upper),
+        ellipsoid_knobs=idx,
+        fixed=fixed,
+    )
+
+
+def _coerce_fixed_knobs(raw, scale, mean, cov, lower, upper, idx, radius) -> tuple[tuple[int, float], ...]:
+    """``fixed`` = {knob name: physical value}; checks names, box membership and a non-empty ellipsoid slice."""
+    if not isinstance(raw, dict):
+        raise ValueError("sim_build.material_ellipsoid.fixed must be an object {knob: value}")
+    out: dict[int, float] = {}
+    for name, val in raw.items():
+        if name not in MATERIAL_ELLIPSOID_KNOBS:
+            raise ValueError(f"sim_build.material_ellipsoid.fixed has unknown knob {name!r}")
+        j = MATERIAL_ELLIPSOID_KNOBS.index(name)
+        v = float(val)
+        if scale[j] == "log":
+            if not v > 0.0:
+                raise ValueError(f"sim_build.material_ellipsoid.fixed.{name} must be > 0, got {val!r}")
+            v = math.log10(v)
+        if not (math.isfinite(v) and lower[j] <= v <= upper[j]):
+            raise ValueError(f"sim_build.material_ellipsoid.fixed.{name}={val!r} lies outside the search box")
+        out[j] = v
+    fe = [j for j in out if j in idx]
+    if fe:
+        sub = np.asarray(cov, dtype=float)[np.ix_(fe, fe)]
+        d = np.array([out[j] - mean[j] for j in fe])
+        m2 = float(d @ np.linalg.solve(sub, d))
+        if m2 >= radius**2:
+            raise ValueError(
+                f"sim_build.material_ellipsoid.fixed values are {math.sqrt(m2):.2f} sigma from the mean, "
+                f"outside the radius-{radius:.3f} ellipsoid (empty slice)"
+            )
+    return tuple(sorted(out.items()))
+
+
+def parse_material_ellipsoid(raw: object) -> MaterialEllipsoid:
+    """Validate a ``sim_build.material_ellipsoid`` JSON object and return it as a :class:`MaterialEllipsoid`."""
+    return _coerce_material_ellipsoid(raw)
+
+
 def _validate_sim_build(block: object) -> None:
     """Raise ValueError if ``sim_build`` is present but invalid."""
     if block is None:
@@ -786,6 +920,8 @@ def _validate_sim_build(block: object) -> None:
         )
     if "support_dr" in block:
         _coerce_support_dr(block["support_dr"])
+    if "material_ellipsoid" in block:
+        _coerce_material_ellipsoid(block["material_ellipsoid"])
 
 
 def parse_sim_build(ranges: dict) -> SimBuildConfig | None:
@@ -816,6 +952,9 @@ def parse_sim_build(ranges: dict) -> SimBuildConfig | None:
         joint_damping_ratio=_coerce_joint_damping_ratio(block.get("joint_damping_ratio")),
         support_dr=(
             _coerce_support_dr(block["support_dr"]) if "support_dr" in block else None
+        ),
+        material_ellipsoid=(
+            _coerce_material_ellipsoid(block["material_ellipsoid"]) if "material_ellipsoid" in block else None
         ),
     )
 

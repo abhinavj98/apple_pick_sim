@@ -105,6 +105,7 @@ from apple_pick_gym.batched_envs.harvest_reward import (
     quat_rotate_vector,
 )
 from apple_pick_gym.batched_envs.sensor_realism import FtSensorConfig, FtSensorModel
+from apple_pick_gym.batched_envs.material_ellipsoid_dr import material_ellipsoid_worlds
 from apple_pick_gym.batched_envs.support_joint_dr import sample_support_joint_dr
 
 _ACTION_DIM = 13
@@ -312,6 +313,22 @@ class ApplePickVicHarvestEnv(ApplePickBatchedBaseEnv):
             )
         if ranges_path is None:
             ranges_path = _RL_HARVEST_RANGES_FIXTURE
+
+        # [material ellipsoid] a fixture with sim_build.material_ellipsoid draws the nine sys-ID material
+        # knobs jointly: spur / stem moduli + zeta go into the per-env params, support kp / roll_kp / zeta
+        # into the support-DR sample. Explicit per_env_params / support_dr_sample (world sets) win.
+        if per_env_params is None and support_dr_sample is None:
+            from apple_pick_sim.fruiting_system import load_ranges
+
+            joint = material_ellipsoid_worlds(
+                load_ranges(Path(ranges_path)),
+                num_envs=int(num_envs),
+                topology_seed=int(topology_seed),
+                rng=self._dr_rng,
+            )
+            if joint is not None:
+                per_env_params, material_sample = joint
+                support_dr_sample = material_sample.to_support_sample()
 
         # Support-joint DR must be in the config BEFORE the build so the pre- and
         # post-grasp settles and the episode snapshot all see the randomized

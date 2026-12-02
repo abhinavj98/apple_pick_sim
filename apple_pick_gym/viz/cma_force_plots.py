@@ -296,12 +296,25 @@ def write_generation_force_plots(
     write_html: bool = True,
     sim_lpf_hz: float | None = _DEFAULT_SIM_LPF_HZ,
     skip_first_frames: int = 0,
+    font_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Write per-direction force/torque/TCP/woody plots for one persisted role."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+
+    fs = float(font_scale)
+    matplotlib.rcParams.update(
+        {
+            "font.size": 10 * fs,
+            "axes.labelsize": 10 * fs,
+            "axes.titlesize": 10 * fs,
+            "xtick.labelsize": 10 * fs,
+            "ytick.labelsize": 10 * fs,
+            "legend.fontsize": 8 * fs,
+        }
+    )
 
     role_dir = Path(role_dir)
     meta_path = role_dir / "metadata.json"
@@ -393,7 +406,7 @@ def write_generation_force_plots(
             fig, axes = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
             fig.suptitle(
                 f"{label} d{d}{title_pull}{title_lpf}  |  {title_extra}",
-                fontsize=11,
+                fontsize=11 * fs,
             )
             for i, ax in enumerate(axes):
                 ax.plot(
@@ -414,7 +427,7 @@ def write_generation_force_plots(
                 ax.set_ylabel(f"{labels[i]} [{unit}]")
                 ax.grid(True, alpha=0.3)
                 if i == 0:
-                    ax.legend(loc="upper right", fontsize=8, ncol=2)
+                    ax.legend(loc="upper right", fontsize=8 * fs, ncol=2)
             for t0, t1 in _hold_spans(tr, phase_r):
                 for ax in axes:
                     ax.axvspan(t0, t1, color="#2563eb", alpha=0.06, lw=0)
@@ -457,14 +470,14 @@ def write_generation_force_plots(
             )
             ax.set_ylabel(f"{stacked_name} [{unit}]")
             pull_txt = _fmt_pull(pull, d)
-            ax.set_title(f"d{d} {pull_txt}".rstrip(), fontsize=9, loc="left")
+            ax.set_title(f"d{d} {pull_txt}".rstrip(), fontsize=9 * fs, loc="left")
             ax.grid(True, alpha=0.3)
             if row_i == 0:
-                ax.legend(loc="upper right", fontsize=8)
+                ax.legend(loc="upper right", fontsize=8 * fs)
         axes[-1].set_xlabel("time [s]")
         fig.suptitle(
             f"Real vs sim {kind_word} — {label}{meta_suffix}{title_lpf}",
-            fontsize=12,
+            fontsize=12 * fs,
         )
         fig.tight_layout(rect=[0, 0, 1, 0.98])
         fig.savefig(out_dir / f"all_directions_{stem}.png", dpi=150)
@@ -578,6 +591,7 @@ def write_holdout_force_plots(
     write_html: bool = True,
     sim_lpf_hz: float | None = _DEFAULT_SIM_LPF_HZ,
     skip_first_frames: int = 0,
+    font_scale: float = 1.0,
 ) -> Path:
     """Write ``structure_XXX/force_plots/holdout/{fitted,baseline}/`` from val bags."""
     run_dir = Path(run_dir)
@@ -627,6 +641,7 @@ def write_holdout_force_plots(
             write_html=write_html,
             sim_lpf_hz=sim_lpf_hz,
             skip_first_frames=skip_first_frames,
+            font_scale=font_scale,
         )
         side_dir = plots_root / str(side)
         bits = [
@@ -771,6 +786,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Drop the first N frames from each bag after LPF (plot-only; default: 0).",
     )
+    p.add_argument(
+        "--font-scale",
+        type=float,
+        default=1.0,
+        help="Multiply title/axis/tick/legend font sizes (holdout plots; default: 1).",
+    )
     return p
 
 
@@ -784,6 +805,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_html=not bool(args.no_html),
             sim_lpf_hz=float(args.sim_lpf_hz),
             skip_first_frames=int(args.skip_first_frames),
+            font_scale=float(args.font_scale),
         )
     else:
         write_run_force_plots(

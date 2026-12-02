@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/block_rm_outside_tmp.py\"",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.claude/hooks/block_rm_outside_tmp.py\"",
             "timeout": 10
           }
         ]
